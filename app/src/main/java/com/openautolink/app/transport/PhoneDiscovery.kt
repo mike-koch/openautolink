@@ -64,6 +64,9 @@ class PhoneDiscovery private constructor(private val context: Context) {
          */
         private const val SWEEP_PARALLELISM = 128
 
+        /** Throttle for the "no IPv4 on any interface" warning. */
+        private const val NO_IFACE_WARN_GAP_MS = 60_000L
+
         /**
          * Interfaces tried first on the phone-discovery sweep. On GM AAOS
          * head units the phone joins the car's AP via `ap_br_swlan0` (a
@@ -152,6 +155,37 @@ class PhoneDiscovery private constructor(private val context: Context) {
     private val _phones = MutableStateFlow<List<DiscoveredPhone>>(emptyList())
     val phones: StateFlow<List<DiscoveredPhone>> = _phones
 
+    /**
+     * Hands the freshest phone address to the Bluetooth advertiser.
+     *
+     * Discovery is fast (mDNS/UDP answer in well under a second, the tuned sweep
+     * in ~4s) and runs continuously. The advertiser's own /24 probe took 7.2s and
+     * repeatedly gave up before the companion replied — measured in-vehicle: the
+     * sweep reported "No companion answered" at 16:34:36 and the companion's reply
+     * arrived at 16:34:49.
+     *
+     * Toggling Bluetooth drops WiFi, so the phone's address genuinely changes
+     * mid-session; publishing on every discovery keeps it current rather than
+     * pinning a value that was right a minute ago.
+     */
+    private fun publishPhoneAddress(
+        host: String,
+        reportedProxyPort: Int? = null,
+        phoneId: String? = null,
+        friendlyName: String? = null,
+    ) {
+        val bt = com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+        // Do not publish this host into the global dial cache before ownership is
+        // proven. Nearby phones share discovery, but only the Bluetooth-owned
+        // attempt may accept/cache this identity.
+        bt.readvertiseForNewCompanionAddress(
+            host = host,
+            reportedProxyPort = reportedProxyPort,
+            reportedPhoneId = phoneId,
+            reportedFriendlyName = friendlyName,
+        )
+    }
+
     private val _isDiscovering = MutableStateFlow(false)
     val isDiscovering: StateFlow<Boolean> = _isDiscovering
 
@@ -171,6 +205,43 @@ class PhoneDiscovery private constructor(private val context: Context) {
 
     private val sweepScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var sweepJob: Job? = null
+
+    /** Global WPP constraint applied even to diagnostics/manual discovery callers. */
+    @Volatile private var interfaceConstraint: String? = null
+
+    fun setInterfaceConstraint(interfaceName: String?) {
+        val normalized = interfaceName?.trim()?.takeIf { it.isNotEmpty() }
+        if (interfaceConstraint == normalized) return
+        stopSweep()
+        interfaceConstraint = normalized
+        if (normalized != null) {
+            synchronized(lock) {
+                byKey.entries.removeAll { (_, entry) ->
+                    entry.host?.let { !isHostAllowed(it) } == true
+                }
+            }
+            publish()
+        }
+        OalLog.i(TAG, "Discovery interface constraint: ${normalized ?: "none"}")
+    }
+
+    private fun isHostAllowed(host: String): Boolean {
+        val selected = interfaceConstraint ?: return true
+        val localIpv4 = currentIpv4Addresses().firstOrNull { it.iface == selected }?.ip
+            ?: return false
+        return WppInterfacePolicy.isPeerOnSelectedSubnet(localIpv4, host)
+    }
+
+    /** Last wall-clock ms at which the \"no IPv4 interface\" warning was emitted. */
+    @Volatile private var lastNoIfaceWarnMs: Long = 0L
+
+    /**
+     * Returns true if at least one real (non-virtual) network interface is
+     * currently up with an IPv4 address. Used by the UI to differentiate
+     * \"phone unreachable\" (interface up, peer absent) from \"car WiFi not
+     * yet up\" (cold boot, hotspot still negotiating) failure modes.
+     */
+    fun hasAnyIpv4Interface(): Boolean = currentIpv4Addresses().isNotEmpty()
 
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -297,6 +368,14 @@ class PhoneDiscovery private constructor(private val context: Context) {
                         TAG,
                         "ServiceUpdated ${si.serviceName} → $host:$port (addrs=${addrs.size}, ipv4=${ipv4?.hostAddress}) phone_id=${phoneId?.take(8)} name=$friendlyName",
                     )
+                    // Wait for an update that carries a real address before
+                    // publishing. Surfacing a null-host entry pollutes the
+                    // chooser and causes auto-connect to try (and log) a
+                    // "missing host" select on a ghost phone.
+                    if (host == null) {
+                        OalLog.d(TAG, "ServiceUpdated with no usable host for ${si.serviceName} — awaiting next update")
+                        return
+                    }
                     addOrUpdate(
                         phoneId = phoneId,
                         friendlyName = friendlyName,
@@ -333,6 +412,12 @@ class PhoneDiscovery private constructor(private val context: Context) {
 
     @Suppress("DEPRECATION")
     private fun resolveLegacy(serviceInfo: NsdServiceInfo) {
+        // NsdManager.resolveService is one-shot and on AAOS frequently
+        // returns a null host on the first resolve (A record not yet
+        // cached). Re-calling resolveService on the same NsdServiceInfo
+        // is rejected silently by the platform, so don't bother retrying
+        // in-callback — the periodic /24 sweep and the next onServiceFound
+        // edge are what actually recover this case.
         try {
             nsdManager?.resolveService(serviceInfo, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {
@@ -341,10 +426,6 @@ class PhoneDiscovery private constructor(private val context: Context) {
 
                 override fun onServiceResolved(si: NsdServiceInfo) {
                     val rawHost = si.host
-                    // IPv6 link-local addresses (fe80::/10) require a scope ID
-                    // (e.g. %wlan0) to connect. Android NSD doesn't surface
-                    // the scope so the address is unusable. Reject and let
-                    // the sweep mechanism find the IPv4 host instead.
                     val host: String? = when {
                         rawHost == null -> null
                         rawHost is java.net.Inet6Address && rawHost.isLinkLocalAddress -> {
@@ -357,6 +438,10 @@ class PhoneDiscovery private constructor(private val context: Context) {
                     val attrs = readTxt(si)
                     val phoneId = attrs["phone_id"]
                     val friendlyName = attrs["friendly_name"]
+                    if (host == null) {
+                        OalLog.d(TAG, "Resolved ${si.serviceName} with no usable host — letting sweep recover")
+                        return
+                    }
                     OalLog.i(
                         TAG,
                         "Resolved ${si.serviceName} → $host:$port phone_id=${phoneId?.take(8)} name=$friendlyName",
@@ -407,13 +492,22 @@ class PhoneDiscovery private constructor(private val context: Context) {
         val all = currentIpv4Addresses() // already filters out vt*, dummy*, etc.
         if (all.isEmpty()) {
             _sweepProgress.value = "No IPv4 on any interface — sweep skipped"
-            OalLog.w(TAG, "Sweep aborted: no IPv4 address on any interface")
+            // Throttle: cold-boot / hotspot-off can spam this every 15s for
+            // minutes. Log once on edge, then debug-level until recovery.
+            val now = System.currentTimeMillis()
+            if (now - lastNoIfaceWarnMs > NO_IFACE_WARN_GAP_MS) {
+                OalLog.w(TAG, "Sweep aborted: no IPv4 address on any interface")
+                lastNoIfaceWarnMs = now
+            } else {
+                OalLog.d(TAG, "Sweep aborted: no IPv4 address on any interface (suppressed)")
+            }
             return
         }
+        lastNoIfaceWarnMs = 0L
 
         // Manual override path: scan only the user-specified interface, no
         // fallback. If the named interface isn't present, log + abort.
-        val forced = forcedInterfaceName?.takeIf { it.isNotBlank() }
+        val forced = interfaceConstraint ?: forcedInterfaceName?.takeIf { it.isNotBlank() }
         if (forced != null) {
             val match = all.filter { it.iface == forced }
             if (match.isEmpty()) {
@@ -468,6 +562,13 @@ class PhoneDiscovery private constructor(private val context: Context) {
      * Run the sweep over [candidates], probing every host on each /24.
      * Returns the count of phones added to the discovery state.
      */
+    private data class SweepPlan(
+        val iface: String,
+        val prefix: String,
+        val localIpv4: String,
+        val selfLastOctet: Int,
+    )
+
     private suspend fun runSweepPhase(
         label: String,
         candidates: List<IfaceAddress>,
@@ -477,22 +578,30 @@ class PhoneDiscovery private constructor(private val context: Context) {
             if (parts.size != 4) return@mapNotNull null
             val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
             val selfLastOctet = parts[3].toIntOrNull() ?: -1
-            Triple(c.iface, prefix, selfLastOctet)
-        }.distinctBy { it.second }
+            SweepPlan(c.iface, prefix, c.ip, selfLastOctet)
+        }.distinctBy { it.prefix }
         if (plans.isEmpty()) return@coroutineScope 0
         var totalDone = 0
         var totalFound = 0
         val totalTargets = plans.size * 254
-        plans.forEach { triple ->
-            val iface = triple.first
-            val prefix = triple.second
-            val selfLastOctet = triple.third
+        plans.forEach { plan ->
+            val iface = plan.iface
+            val prefix = plan.prefix
+            val selfLastOctet = plan.selfLastOctet
             val targets: List<String> = (1..254).filter { it != selfLastOctet }.map { "$prefix.$it" }
             targets.chunked(SWEEP_PARALLELISM).forEach { chunk ->
                 val deferreds = chunk.map { ip ->
                     async(Dispatchers.IO) {
-                        val ident = probeHost(ip)
+                        val ident = probeHost(ip, sourceIpv4 = plan.localIpv4)
                         if (ident != null) {
+                            // Remember where the companion lives so the Bluetooth
+                            // advertiser can ask it for its AA proxy port.
+                            publishPhoneAddress(
+                                host = ip,
+                                reportedProxyPort = ident.wppProxyPort,
+                                phoneId = ident.phoneId,
+                                friendlyName = ident.friendlyName,
+                            )
                             addOrUpdate(
                                 phoneId = ident.phoneId,
                                 friendlyName = ident.friendlyName,
@@ -511,7 +620,7 @@ class PhoneDiscovery private constructor(private val context: Context) {
                 _sweepProgress.value = "$label sweep $iface… $totalDone/$totalTargets ($totalFound found)"
             }
         }
-        _sweepProgress.value = "$label sweep complete: $totalFound phone(s) on ${plans.map { it.second + ".0/24" }}"
+        _sweepProgress.value = "$label sweep complete: $totalFound phone(s) on ${plans.map { it.prefix + ".0/24" }}"
         OalLog.i(TAG, "$label sweep complete: $totalFound phone(s)")
         totalFound
     }
@@ -522,12 +631,42 @@ class PhoneDiscovery private constructor(private val context: Context) {
         _isSweeping.value = false
     }
 
-    private data class IdentityResult(val phoneId: String?, val friendlyName: String?)
+    private data class IdentityResult(
+        val phoneId: String?,
+        val friendlyName: String?,
+        /**
+         * Companion's local AA-proxy port, or 0 when it is not running one.
+         *
+         * The car advertises 127.0.0.1:<this> to Android Auto over Bluetooth, so
+         * the phone connects to its own loopback and the car's access point never
+         * has to permit an inbound connection — which it does not.
+         */
+        val wppProxyPort: Int = 0,
+    )
 
-    private suspend fun probeHost(host: String): IdentityResult? = withContext(Dispatchers.IO) {
+    /**
+     * Reads the optional "wpp=<port>" field from an identity response.
+     *
+     * Absent on older companions, so a missing or malformed value is not an
+     * error — callers either keep the attempt-owned reserved bootstrap port or
+     * perform one compatibility re-advertise after a positive identity reply.
+     */
+    private fun parseWppPort(parts: List<String>): Int =
+        parts.firstOrNull { it.startsWith("wpp=") }
+            ?.removePrefix("wpp=")
+            ?.trim()
+            ?.toIntOrNull()
+            ?.takeIf { it in 1..65535 }
+            ?: 0
+
+    private suspend fun probeHost(
+        host: String,
+        sourceIpv4: String,
+    ): IdentityResult? = withContext(Dispatchers.IO) {
         withTimeoutOrNull((SWEEP_CONNECT_TIMEOUT_MS + SWEEP_READ_TIMEOUT_MS + 200).toLong()) {
             val socket = Socket()
             try {
+                socket.bind(InetSocketAddress(sourceIpv4, 0))
                 socket.connect(InetSocketAddress(host, IDENTITY_PORT), SWEEP_CONNECT_TIMEOUT_MS)
                 socket.soTimeout = SWEEP_READ_TIMEOUT_MS
                 val out = socket.getOutputStream()
@@ -548,10 +687,13 @@ class PhoneDiscovery private constructor(private val context: Context) {
                     return@withTimeoutOrNull null
                 }
                 val payload = line.removePrefix(OalProtocol.IDENTITY_PROBE_RESPONSE_PREFIX)
-                val parts = payload.split('\t', limit = 2)
+                // No limit: newer companions append "wpp=<port>" as a third field.
+                // The old `limit = 2` folded it into friendlyName.
+                val parts = payload.split('\t')
                 IdentityResult(
                     phoneId = parts.getOrNull(0)?.takeIf { it.isNotBlank() },
                     friendlyName = parts.getOrNull(1)?.takeIf { it.isNotBlank() },
+                    wppProxyPort = parseWppPort(parts),
                 )
             } catch (e: Exception) {
                 // Most failures are "host unreachable" / timeout — expected
@@ -597,6 +739,7 @@ class PhoneDiscovery private constructor(private val context: Context) {
     suspend fun udpBroadcast(
         broadcastAddress: String? = null,
         listenWindowMs: Long = 600L,
+        sourceIpv4: String? = null,
     ): Int = withContext(Dispatchers.IO) {
         val target = try {
             if (broadcastAddress != null) InetAddress.getByName(broadcastAddress)
@@ -607,10 +750,16 @@ class PhoneDiscovery private constructor(private val context: Context) {
         }
         var socket: DatagramSocket? = null
         try {
-            socket = DatagramSocket().apply {
+            val datagramSocket = DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(
+                    if (sourceIpv4 != null) InetSocketAddress(sourceIpv4, 0)
+                    else InetSocketAddress(0),
+                )
                 broadcast = true
                 soTimeout = 200 // per-receive timeout; loop until window elapses
             }
+            socket = datagramSocket
             val payload = OalProtocol.IDENTITY_PROBE_REQUEST.toByteArray(Charsets.UTF_8)
             val outPacket = DatagramPacket(payload, payload.size, target, OalProtocol.UDP_DISCOVERY_PORT)
             socket.send(outPacket)
@@ -627,6 +776,12 @@ class PhoneDiscovery private constructor(private val context: Context) {
                     continue
                 }
                 val replyHost = recvPacket.address?.hostAddress ?: continue
+                if (sourceIpv4 != null &&
+                    !WppInterfacePolicy.isPeerOnSelectedSubnet(sourceIpv4, replyHost)
+                ) {
+                    OalLog.i(TAG, "UDP discovery rejected $replyHost — outside selected source $sourceIpv4")
+                    continue
+                }
                 val replyText = String(
                     recvPacket.data, recvPacket.offset, recvPacket.length, Charsets.UTF_8,
                 ).trimEnd('\n', '\r')
@@ -635,7 +790,7 @@ class PhoneDiscovery private constructor(private val context: Context) {
                 }
                 val parts = replyText
                     .removePrefix(OalProtocol.IDENTITY_PROBE_RESPONSE_PREFIX)
-                    .split('\t', limit = 2)
+                    .split('\t')
                 val replyId = parts.getOrNull(0)?.takeIf { it.isNotBlank() } ?: continue
                 if (!seenIds.add(replyId)) continue
                 OalLog.i(
@@ -674,6 +829,24 @@ class PhoneDiscovery private constructor(private val context: Context) {
         return "${parts[0]}.${parts[1]}.${parts[2]}.255"
     }
 
+    /** Broadcast only on the explicitly selected interface. */
+    suspend fun udpBroadcastOnInterface(
+        forcedInterfaceName: String,
+        listenWindowMs: Long = 600L,
+    ): Int {
+        val entry = currentIpv4Addresses().firstOrNull { it.iface == forcedInterfaceName }
+        if (entry == null) {
+            OalLog.w(TAG, "UDP discovery skipped — selected interface '$forcedInterfaceName' is unavailable")
+            return 0
+        }
+        val bcast = broadcastFor24(entry.ip) ?: return 0
+        return udpBroadcast(
+            broadcastAddress = bcast,
+            listenWindowMs = listenWindowMs,
+            sourceIpv4 = entry.ip,
+        )
+    }
+
     /**
      * Run a UDP broadcast on every usable /24 we have a local address on.
      * Mirrors the sweep's interface-enumeration logic but completes in a
@@ -681,6 +854,10 @@ class PhoneDiscovery private constructor(private val context: Context) {
      * all interfaces.
      */
     suspend fun udpBroadcastAllInterfaces(listenWindowMs: Long = 600L): Int {
+        val constrained = interfaceConstraint
+        if (constrained != null) {
+            return udpBroadcastOnInterface(constrained, listenWindowMs)
+        }
         val ifaces = currentIpv4Addresses()
         if (ifaces.isEmpty()) return 0
         // Prefer AP-bridge interfaces first (GM `ap_br_swlan0` etc.) — same
@@ -771,6 +948,21 @@ class PhoneDiscovery private constructor(private val context: Context) {
         mdnsServiceName: String?,
         viaSource: SourceBit,
     ) {
+        if (host != null && !isHostAllowed(host)) {
+            OalLog.i(TAG, "Discovery rejected $host — outside selected interface constraint " +
+                    "${interfaceConstraint ?: "none"}")
+            return
+        }
+        // Every discovery source funnels through here, so this is the one place
+        // that always has the freshest address for the Bluetooth advertiser.
+        host?.takeIf { it.isNotBlank() }?.let {
+            publishPhoneAddress(
+                host = it,
+                phoneId = phoneId,
+                friendlyName = friendlyName,
+            )
+        }
+
         synchronized(lock) {
             val canonicalKey = keyFor(phoneId, mdnsServiceName, host)
             var existing = byKey[canonicalKey]

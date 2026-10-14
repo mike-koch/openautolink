@@ -38,6 +38,8 @@ import kotlinx.coroutines.runBlocking
  *   video_auto_negotiate --ez bvalue <bool>    true/false
  *   video_codec         --es svalue <str>      h264, h265
  *   video_fps           --ei value <int>       30, 60
+ *   gal_version         --es svalue <1.7|4.3|5.0|5.1|6.0>
+ *   experimental_gal6   --ez bvalue <bool>     legacy alias for 1.7/6.0
  *   direct_transport    --es svalue <str>      hotspot, usb
  *   drive_side          --es svalue <str>      left, right
  *   manual_ip_enabled   --ez bvalue <bool>     true/false
@@ -110,6 +112,19 @@ class SettingsReceiver : BroadcastReceiver() {
                     val v = intent.getIntExtra("value", -1)
                     if (v > 0) { prefs.setVideoFps(v); log("video_fps=$v") }
                 }
+                "gal_version" -> {
+                    val v = intent.getStringExtra("svalue") ?: return@runBlocking
+                    val safeVersion = com.openautolink.app.transport.aasdk.GalProtocolPolicy
+                        .resolvePersistedVersion(v)
+                    prefs.setGalVersion(safeVersion); log("gal_version=$safeVersion")
+                }
+                // Backward-compatible maintainer command for scripts that still
+                // set the former Boolean toggle.
+                "experimental_gal6" -> {
+                    val v = intent.getBooleanExtra("bvalue", false)
+                    val version = if (v) "6.0" else "1.7"
+                    prefs.setGalVersion(version); log("gal_version=$version (legacy toggle)")
+                }
                 "direct_transport" -> {
                     val v = intent.getStringExtra("svalue") ?: return@runBlocking
                     prefs.setDirectTransport(v); log("direct_transport=$v")
@@ -133,10 +148,6 @@ class SettingsReceiver : BroadcastReceiver() {
                 "mic_source" -> {
                     val v = intent.getStringExtra("svalue") ?: return@runBlocking
                     prefs.setMicSource(v); log("mic_source=$v")
-                }
-                "call_audio_via_car" -> {
-                    val v = intent.getBooleanExtra("bvalue", false)
-                    prefs.setCallAudioViaCar(v); log("call_audio_via_car=$v")
                 }
                 "bt_mac_override" -> {
                     val v = intent.getStringExtra("svalue") ?: ""
@@ -175,6 +186,7 @@ class SettingsReceiver : BroadcastReceiver() {
                     micSourcePreference = prefs.micSource.first(),
                     scalingMode = prefs.videoScalingMode.first(),
                     directTransport = prefs.directTransport.first(),
+                    wppInterfaceName = prefs.wppApInterface.first(),
                     hotspotSsid = prefs.hotspotSsid.first(),
                     hotspotPassword = prefs.hotspotPassword.first(),
                     videoAutoNegotiate = prefs.videoAutoNegotiate.first(),
@@ -190,9 +202,11 @@ class SettingsReceiver : BroadcastReceiver() {
                     aaAutoMargins = prefs.aaAutoMargins.first(),
                     videoFps = prefs.videoFps.first(),
                     driveSide = prefs.driveSide.first(),
+                    gpsForwarding = prefs.gpsForwarding.first(),
                     manualIpAddress = if (prefs.manualIpEnabled.first())
                         prefs.manualIpAddress.first().takeIf { it.isNotBlank() } else null,
-                    callAudioViaCar = prefs.callAudioViaCar.first(),
+                    galVersion = prefs.galVersion.first(),
+                    seedIdrThresholds = prefs.seedIdrThresholds.first(),
                 )
                 OalLog.i("SettingsRcv", "RECONNECT: triggered")
             } catch (e: Exception) {

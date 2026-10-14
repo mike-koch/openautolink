@@ -1,5 +1,6 @@
 package com.openautolink.app.cluster
 
+import android.os.SystemClock
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -10,6 +11,7 @@ import androidx.car.app.Session
 import androidx.car.app.model.Action
 import androidx.car.app.model.ActionStrip
 import androidx.car.app.model.CarIcon
+import androidx.car.app.model.CarText
 import androidx.car.app.model.Template
 import androidx.car.app.navigation.NavigationManager
 import androidx.car.app.navigation.NavigationManagerCallback
@@ -28,12 +30,14 @@ import androidx.lifecycle.LifecycleOwner
 import com.openautolink.app.navigation.ManeuverIconRenderer
 import com.openautolink.app.navigation.ManeuverState
 import com.openautolink.app.navigation.ManeuverType
+import com.openautolink.app.navigation.VehicleEnergyForecastPolicy
 import com.openautolink.app.navigation.LaneInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.time.Duration
@@ -106,7 +110,10 @@ class OalClusterSession : Session() {
 
     private suspend fun collectNavigationState() {
         var debounceJob: Job? = null
-        ClusterNavigationState.state.collectLatest { maneuver ->
+        combine(
+            ClusterNavigationState.state,
+            ClusterNavigationState.vehicleEnergyForecast,
+        ) { maneuver, _ -> maneuver }.collectLatest { maneuver ->
             debounceJob?.cancel()
             debounceJob = scope?.launch {
                 delay(200)
@@ -198,7 +205,15 @@ class OalClusterSession : Session() {
             } else {
                 eta
             }
-            val destEstimate = TravelEstimate.Builder(destDistance, destEta).build()
+            val destEstimateBuilder = TravelEstimate.Builder(destDistance, destEta)
+            val forecast = ClusterNavigationState.vehicleEnergyForecast.value
+            if (VehicleEnergyForecastPolicy.isFresh(forecast, SystemClock.elapsedRealtime())) {
+                VehicleEnergyForecastPolicy.tripText(
+                    forecast,
+                    ClusterNavigationState.batteryCapacityWh,
+                )?.let { destEstimateBuilder.setTripText(CarText.create(it)) }
+            }
+            val destEstimate = destEstimateBuilder.build()
             tripBuilder.addDestination(destBuilder.build(), destEstimate)
         }
 
@@ -289,10 +304,32 @@ internal fun buildManeuver(maneuver: ManeuverState, carContext: CarContext): Man
     // Path 2: VectorDrawable fallback
     val type = mapManeuverTypeToCarApp(maneuver.type)
     val builder = Maneuver.Builder(type)
+    // Roundabout maneuver types REQUIRE an exit number — androidx
+    // Maneuver.Builder.build() throws IllegalArgumentException
+    // ("Maneuver missing roundaboutExitNumber") for any TYPE_ROUNDABOUT_*
+    // without one, which dropped the whole cluster Trip on every roundabout
+    // and stopped nav guidance updating (issue #42). The exit number is
+    // already carried on ManeuverState; default to 1 if the phone didn't
+    // supply it (better a slightly-wrong exit count than a dropped Trip).
+    if (isRoundaboutManeuverType(type)) {
+        builder.setRoundaboutExitNumber(
+            (maneuver.roundaboutExitNumber ?: 1).coerceAtLeast(1)
+        )
+    }
     val resId = ManeuverIconRenderer.drawableForManeuver(maneuver.type)
     builder.setIcon(CarIcon.Builder(IconCompat.createWithResource(carContext, resId)).build())
     return builder.build()
 }
+
+/** True for the androidx Maneuver.TYPE_ROUNDABOUT_* constants that mandate an
+ *  exit number on build(). Kept in sync with the roundabout cases in
+ *  [mapManeuverTypeToCarApp]. */
+internal fun isRoundaboutManeuverType(type: Int): Boolean = type == Maneuver.TYPE_ROUNDABOUT_ENTER_CCW ||
+    type == Maneuver.TYPE_ROUNDABOUT_EXIT_CCW ||
+    type == Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CW ||
+    type == Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CCW ||
+    type == Maneuver.TYPE_ROUNDABOUT_ENTER_CW ||
+    type == Maneuver.TYPE_ROUNDABOUT_EXIT_CW
 
 internal fun mapManeuverTypeToCarApp(type: ManeuverType): Int = when (type) {
     ManeuverType.DEPART -> Maneuver.TYPE_DEPART

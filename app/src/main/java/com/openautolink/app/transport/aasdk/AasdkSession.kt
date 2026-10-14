@@ -1,17 +1,26 @@
 package com.openautolink.app.transport.aasdk
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.openautolink.app.audio.AudioFrame
 import com.openautolink.app.diagnostics.OalLog
+import com.openautolink.app.navigation.ChargingStationDetails
+import com.openautolink.app.navigation.EnergyAtDistance
+import com.openautolink.app.navigation.VehicleEnergyForecast
 import com.openautolink.app.transport.AudioPurpose
 import com.openautolink.app.transport.ConnectionState
 import com.openautolink.app.transport.ControlMessage
+import com.openautolink.app.transport.WppInterfacePolicy
+import com.openautolink.app.transport.bluetooth.AaWirelessBtControl
 import com.openautolink.app.transport.hotspot.TcpConnector
 import com.openautolink.app.transport.usb.UsbConnectionManager
 import com.openautolink.app.video.VideoFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +32,7 @@ import kotlinx.coroutines.launch
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * AA session backed by native aasdk via JNI.
@@ -45,6 +55,7 @@ class AasdkSession(
 
     companion object {
         private const val TAG = "AasdkSession"
+        private const val FORCE_RECONNECT_GUARD_MS = 3_000L
 
         /** Process-wide native onError coalescer.
          *
@@ -65,13 +76,62 @@ class AasdkSession(
 
     // -- Output flows (consumed by SessionManager) --
 
+    @Volatile var evTelemetryToken: String = java.util.UUID.randomUUID().toString()
+        private set
+    private val evReceiptLock = Any()
+    fun beginEvTelemetryGeneration() = synchronized(evReceiptLock) {
+        evTelemetryToken = java.util.UUID.randomUUID().toString()
+    }
+    private fun telemetryCallback(): AasdkSessionCallback {
+        val owner = evTelemetryToken
+        return object : AasdkSessionCallback by this {
+            override fun onSessionStopped(reason: String) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) {
+                        com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.gap(owner, "phone_disconnected")
+                    }
+                }
+                this@AasdkSession.onSessionStopped(reason)
+            }
+            override fun onNavigationStatus(status: Int) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) this@AasdkSession.onNavigationStatus(status)
+                }
+            }
+            override fun onNavigationTurn(maneuver: String, road: String, iconPng: ByteArray?) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) this@AasdkSession.onNavigationTurn(maneuver, road, iconPng)
+                }
+            }
+            override fun onNavigationDistance(distanceMeters: Int, etaSeconds: Int, displayDistance: String?, displayUnit: String?) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) this@AasdkSession.onNavigationDistance(distanceMeters, etaSeconds, displayDistance, displayUnit)
+                }
+            }
+            override fun onNavigationFullState(maneuver: String?, road: String?, iconPng: ByteArray?, distanceMeters: Int, etaSeconds: Int, displayDistance: String?, displayUnit: String?, lanes: String?, cue: String?, roundaboutExitNumber: Int, currentRoad: String?, destination: String?, etaFormatted: String?, timeToArrivalSeconds: Long, destDistanceMeters: Int, destDistDisplay: String?, destDistUnit: String?) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) this@AasdkSession.onNavigationFullState(maneuver, road, iconPng, distanceMeters, etaSeconds, displayDistance, displayUnit, lanes, cue, roundaboutExitNumber, currentRoad, destination, etaFormatted, timeToArrivalSeconds, destDistanceMeters, destDistDisplay, destDistUnit)
+                }
+            }
+            override fun onVehicleEnergyForecast(nextStopDistanceMeters: Int, nextStopArrivalEnergyWh: Int, nextStopTimeSeconds: Int, distanceToEmptyMeters: Int, distanceToEmptyEnergyWh: Int, distanceToEmptyTimeSeconds: Int, forecastQuality: Int, minimumDepartureEnergyWh: Int, maximumRatedPowerWatts: Int, estimatedChargingTimeSeconds: Int) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) this@AasdkSession.onVehicleEnergyForecast(nextStopDistanceMeters, nextStopArrivalEnergyWh, nextStopTimeSeconds, distanceToEmptyMeters, distanceToEmptyEnergyWh, distanceToEmptyTimeSeconds, forecastQuality, minimumDepartureEnergyWh, maximumRatedPowerWatts, estimatedChargingTimeSeconds)
+                }
+            }
+            override fun onNativeLog(level: Int, tag: String, message: String) {
+                synchronized(evReceiptLock) {
+                    if (owner == evTelemetryToken) this@AasdkSession.onNativeLog(level, tag, message)
+                }
+            }
+        }
+    }
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
     private val _videoFrames = MutableSharedFlow<VideoFrame>(extraBufferCapacity = 30)
     val videoFrames: SharedFlow<VideoFrame> = _videoFrames.asSharedFlow()
 
-    /** Negotiated video codec type from phone. 3=H.264, 5=H.264_BP, 7=H.265 */
+    /** Negotiated video codec type from phone. 3=H.264, 5=VP9, 7=H.265 */
     private val _negotiatedCodecType = MutableStateFlow(0)
     val negotiatedCodecType: StateFlow<Int> = _negotiatedCodecType.asStateFlow()
 
@@ -81,18 +141,85 @@ class AasdkSession(
     private val _controlMessages = MutableSharedFlow<ControlMessage>(extraBufferCapacity = 64)
     val controlMessages: Flow<ControlMessage> = _controlMessages.asSharedFlow()
 
+    /**
+     * Native audio callbacks arrive on one io_service strand. The mailbox keeps
+     * only the latest lifecycle state for each of the five purposes, while a
+     * conflated wake signal preserves nonblocking delivery without an unbounded
+     * peer-driven queue.
+     */
+    private val pendingAudioLifecycle = AudioLifecycleMailbox()
+    private val audioLifecycleSignals = Channel<Unit>(Channel.CONFLATED)
+    private val audioLifecycleLock = Any()
+    private val audioLifecycleClosed = AtomicBoolean(false)
+    private val audioLifecycleJob: Job = scope.launch {
+        for (signal in audioLifecycleSignals) {
+            while (true) {
+                var rejected: ControlMessage? = null
+                val hadMessage = synchronized(audioLifecycleLock) {
+                    if (audioLifecycleClosed.get()) {
+                        false
+                    } else {
+                        val message = pendingAudioLifecycle.poll()
+                            ?: return@synchronized false
+                        if (!_controlMessages.tryEmit(message)) rejected = message
+                        true
+                    }
+                }
+                if (!hadMessage) break
+                rejected?.let { message ->
+                    val requeued = synchronized(audioLifecycleLock) {
+                        !audioLifecycleClosed.get() && pendingAudioLifecycle.offerFirst(message)
+                    }
+                    if (requeued) {
+                        delay(1)
+                    } else {
+                        com.openautolink.app.diagnostics.DiagnosticLog.e(
+                            "audio",
+                            "Audio lifecycle publication rejected: ${message::class.simpleName}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private val _vehicleEnergyForecast = MutableStateFlow<VehicleEnergyForecast?>(null)
+    val vehicleEnergyForecast: StateFlow<VehicleEnergyForecast?> =
+        _vehicleEnergyForecast.asStateFlow()
+
     // -- Config (set before start()) --
 
     var sdrConfig = AasdkSdrConfig()
 
-    // TCP connector — used in "hotspot" transport mode (Car Hotspot / Phone Hotspot)
-    private var _tcpConnector: TcpConnector? = null
+    // TCP connector — hotspot transport or WPP's companion-proxy route.
+    @Volatile private var _tcpConnector: TcpConnector? = null
+    /** Serializes connector ownership, socket handoff, and synchronous teardown. */
+    private val connectionStartLock = Any()
+
+    /** WPP inbound fallback while no companion-proxy endpoint has been selected. */
+    @Volatile
+    private var _wppServer: com.openautolink.app.transport.hotspot.WppTcpServer? = null
+
+    // -- (A) Video frame-flow diagnostic counters --
+    // Periodically summarize inbound frame flow into the triaged DiagnosticLog
+    // so a black-video gap definitively shows whether bytes are still arriving
+    // (P-frames flowing but no IDR to anchor) vs the encoder being silent.
+    // All touched only from onVideoFrame (native io thread) + reset on start.
+    private var vfWindowStartMs: Long = 0L
+    private var vfFrameCount: Int = 0
+    private var vfKeyframeCount: Int = 0
+    private var vfByteCount: Long = 0L
+    private var vfLastFrameMs: Long = 0L
+    private val vfLogIntervalMs = 2000L
 
     // USB connection manager — only used in "usb" transport mode
     private var _usbConnectionManager: UsbConnectionManager? = null
 
-    /** Current transport mode: "hotspot" or "usb" */
+    /** Current transport mode: "hotspot", "usb", or "wpp". */
     var transportMode: String = "hotspot"
+
+    /** Immutable interface name owned by this WPP session generation. */
+    var wppInterfaceName: String = "ap_br_swlan0"
 
     /** Manual IP address for testing (emulator). Overrides gateway/mDNS discovery. */
     var manualIpAddress: String? = null
@@ -114,8 +241,39 @@ class AasdkSession(
     private var lastFailureWasProtocolError = false
 
     private var transportPipe: AasdkTransportPipe? = null
+    private val detachedUsbTransports =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<AasdkTransportPipe>()
 
-    // -- Lifecycle --
+    /**
+     * Handle to the single pending auto-reconnect coroutine (the backoff delay +
+     * transport restart scheduled from [onSessionStopped]). Tracked so that (a)
+     * a new teardown cancels an already-pending retry instead of stacking a
+     * second timer, and (b) a successful [onSessionStarted] cancels any pending
+     * retry so a STALE timer can't tear down the healthy session it raced with.
+     *
+     * Root cause of the deep-sleep reconnect storm (0.1.363 log 2026-07-19):
+     * several rapid teardowns during the wake window each armed their own
+     * fire-and-forget `scope.launch { delay(); startTcp() }` with no handle, so
+     * a leftover timer restarted the transport on top of an already-connected
+     * session — killing it and scheduling yet another retry (self-perpetuating).
+     * Guarded by [reconnectLock]; assignments and cancels are serialized.
+     */
+    @Volatile
+    private var reconnectJob: kotlinx.coroutines.Job? = null
+    private val reconnectLock = Any()
+    private val forceReconnectGate = ReconnectSingleFlightGate()
+
+    private fun cancelPendingReconnect(why: String) {
+        synchronized(reconnectLock) {
+            reconnectJob?.let {
+                if (it.isActive) {
+                    it.cancel()
+                    OalLog.i(TAG, "Cancelled pending reconnect ($why)")
+                }
+            }
+            reconnectJob = null
+        }
+    }
 
     fun start() {
         explicitStop = false
@@ -126,95 +284,477 @@ class AasdkSession(
 
         when (transportMode) {
             "usb" -> startUsb()
+            "wpp" -> startWpp()
             else -> startTcp()
         }
     }
 
-    private fun startTcp() {
-        OalLog.i(TAG, "Starting aasdk session (TCP/hotspot transport)")
-        _tcpConnector?.stop()
-        _tcpConnector = TcpConnector(
-            context,
-            scope,
-            onSocketReady = { tcpSocket ->
+    /**
+     * Google WiFi Projection Protocol bootstrap.
+     *
+     * Standard WPP advertises the head unit's `{ip, port}` over Bluetooth RFCOMM
+     * and the phone opens TCP inbound. On GM, OAL may instead advertise the
+     * companion's phone-local proxy; then [dialCompanion] stops this inbound
+     * listener and the car dials outbound from the same selected interface.
+     *
+     * The native session neither knows nor cares which side dialled — it needs a
+     * connected socket — so this reuses [handleConnection] unchanged.
+     */
+    private fun startWpp(recovery: Boolean = false) {
+        // Which side dials depends on which endpoint we advertised over Bluetooth.
+        //
+        //   companion loopback  -> the COMPANION is the server (it listens on 5277
+        //                          for us, and bridges AA's localhost connection to
+        //                          that socket). We must DIAL OUT, exactly as in
+        //                          ordinary hotspot mode.
+        //   car's own address   -> WE are the server and the phone dials in.
+        //
+        // Getting this wrong deadlocks silently with both ends listening: observed
+        // in-vehicle at 16:18, where AA connected to the companion's proxy and the
+        // companion then timed out with "No car socket within 30000ms — AA
+        // connected but no car ready", because the car was listening too.
+        // If we already know where the companion is, dial it now.
+        //
+        // Save & Reconnect restarts the session, and the restart came up in
+        // listen mode waiting for an inbound connection the car's AP will not
+        // permit. No new Bluetooth handshake follows a restart — the phone is
+        // already connected and has no reason to re-dial — so the car sat
+        // listening forever showing "searching for phone" while the phone showed
+        // "connected". Discovery even found the phone; nothing acted on it,
+        // because in WPP mode only the handshake triggers a dial.
+        if (recovery) {
+            val known = com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                .withIdentityValidatedCompanion { address ->
+                    OalLog.i(TAG, "WPP recovery with a known companion at $address — dialling " +
+                            "and refreshing SDP so Android Auto opens a replacement socket")
+                    startTcp(manualIp = address)
+                }
+            // One recovery owner performs exactly one refresh. If a companion is
+            // known, its source-bound connector is started before publication. If
+            // not, the bind-ready callback below publishes only after the selected-
+            // interface listener really exists.
+            if (known != null) {
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl.readvertise()
+                return
+            }
+        } else {
+            OalLog.i(TAG, "Initial WPP owner installed — waiting for its admitted Bluetooth " +
+                    "handshake instead of pre-dialling a cached companion")
+        }
+        // NOTE: the ByeBye for this path lives in startTcp(), not here — Save &
+        // Reconnect reaches the transport through connect(), never through
+        // SessionManager.reconnect(), so a goodbye added there is never sent.
+        // Measured: "stop() closing transport WITHOUT ByeBye reason=stopped"
+        // followed by ~50 handshakes in 60s with no reconnection.
+
+        // Otherwise wait for the handshake to tell us where to go.
+        // Deliberately NOT deciding listen-vs-dial here.
+        //
+        // At session start the companion's address is almost always unknown -
+        // discovery has not run yet - so this used to pick "listen" every time and
+        // could never change its mind. Measured: the listener bound at 16:16:43,
+        // the companion was located at 16:21:35, and in between the car completed
+        // ten handshakes advertising the companion's proxy while never dialling it
+        // once. Android Auto connected to that proxy ten times and timed out ten
+        // times.
+        //
+        // The dial is now triggered by the Bluetooth handshake instead, at the
+        // moment it selects the loopback endpoint and therefore knows the address.
+        // See AaWirelessBtControl -> onCompanionSelected.
+
+        OalLog.i(TAG, "Starting WPP selected-interface inbound listener; " +
+                "the handshake may switch to the companion's outbound proxy")
+        _wppServer?.stop()
+        lateinit var server: com.openautolink.app.transport.hotspot.WppTcpServer
+        server = com.openautolink.app.transport.hotspot.WppTcpServer(
+            scope = scope,
+            onSocketReady = { wppSocket ->
                 scope.launch(Dispatchers.IO) {
-                    OalLog.i(TAG, "TCP socket ready — starting aasdk native session")
-                    handleConnection(tcpSocket)
+                    synchronized(connectionStartLock) {
+                        if (_wppServer !== server) {
+                            OalLog.i(TAG, "Retired WPP server delivered a late socket — closing it")
+                            runCatching { wppSocket.close() }
+                        } else {
+                            OalLog.i(TAG, "WPP socket accepted — starting aasdk native session")
+                            handleConnection(wppSocket)
+                        }
+                    }
                 }
             },
-            onConnectFailure = {
-                // Drive the same reconnectAttempt counter the session-stopped
-                // path uses, so picker escalation works even when we never
-                // got to handshake (companion not listening, phone off-net).
-                consecutiveReconnectFailures++
-                _reconnectAttempt.value = consecutiveReconnectFailures
+            onBound = {
+                if (recovery) {
+                    OalLog.i(TAG, "WPP recovery listener bound — refreshing SDP")
+                    com.openautolink.app.transport.bluetooth.AaWirelessBtControl.readvertise()
+                }
             },
+            bindInterfaceName = wppInterfaceName,
         )
-        _tcpConnector?.manualIp = manualIpAddress
-        _tcpConnector?.start()
+        _wppServer = server
+        server.start()
+    }
+
+    /** Wait until WPP has a real selected-interface listener before admission. */
+    suspend fun awaitWppTransportReady(): Boolean {
+        if (transportMode != "wpp") return true
+        return _wppServer?.awaitBound() == true
+    }
+
+    /** Resolve a pending bind wait before a lifecycle replacement queues on its mutex. */
+    fun cancelPendingWppTransportStart(reason: String) {
+        if (transportMode != "wpp") return
+        val server = _wppServer ?: return
+        OalLog.i(TAG, "Cancelling WPP transport start before $reason")
+        server.stop()
+        if (_wppServer === server) _wppServer = null
+    }
+
+    /**
+     * Dial a companion that the Bluetooth handshake just located.
+     *
+     * Called when the handshake selects the loopback endpoint, so the car socket
+     * is opened before Android Auto is told to connect - rather than the proxy
+     * holding an AA connection open waiting for a car that never dials.
+     */
+    /**
+     * Invoked immediately before each native session start, so the UI can make
+     * sure the decoder still has a surface.
+     */
+    @Volatile
+    var onNativeSessionStarting: (() -> Boolean)? = null
+
+    /** Desired HU mute state, retained across native transport replacement. */
+    private val headUnitMuteLock = Any()
+    @Volatile
+    var desiredHeadUnitMuted: Boolean? = null
+        private set
+    private val nativeSessionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun currentNativeSessionGeneration(): Long = nativeSessionGeneration.get()
+
+    /** Tracks the TCP target across every start path, including WPP restart. */
+    private val companionDialState = CompanionDialState()
+
+    /**
+     * True briefly around a deliberate session replacement.
+     *
+     * The native error that follows our own teardown looks identical to a real
+     * protocol rejection, and misreading it inflates the reconnect backoff.
+     */
+    @Volatile
+    private var selfInflictedTeardown = false
+
+    fun dialCompanion(ip: String) {
+        // The ignition-cycle simulation holds the session down deliberately;
+        // reconnecting mid-window makes the test meaningless.
+        if (com.openautolink.app.transport.bluetooth.AaWirelessBtControl.simulatedIgnitionOff) {
+            OalLog.i(TAG, "Ignition simulation is in its off window — not dialling $ip")
+            return
+        }
+        // Refuse only a same-target dial that is genuinely in flight. An active
+        // connector can also be an endless retry to a phone that has left the car;
+        // when Bluetooth resolves a different phone, that retry must be replaced.
+        // Refusing whenever a connector merely EXISTS makes stale ownership
+        // permanent and is why Liz's reachable companion was ignored all day.
+        val existing = _tcpConnector
+        val existingIsActive = existing?.isActive == true
+        if (companionDialState.shouldIgnoreActiveDial(ip, existingIsActive)) {
+            OalLog.i(TAG, "Already dialling $ip — ignoring the same-target request while " +
+                    "that connector is still active")
+            return
+        }
+        // A live native session outranks a fresh handshake asking us to dial.
+        //
+        // Re-advertising (0.1.422) makes the phone re-dial over Bluetooth, which
+        // produces a new handshake, which resolves the endpoint and calls back
+        // here. Dialling then tears down the session that handshake was for —
+        // handleConnection() replaces the live pipe — which surfaces as a
+        // protocol error, schedules a retry, and the retry re-advertises again.
+        // Measured 2026-08-10 08:21-08:24: 13 endpoint resolutions, 21 session
+        // deaths, sessions dying 8ms after being created, for three minutes.
+        //
+        // It only stopped because the backoff grew to 30s and finally left a gap
+        // long enough for one session to outlive the next handshake.
+        //
+        // If a session is already carrying data to this same companion, the
+        // handshake is telling us something we have already acted on.
+        if (companionDialState.shouldIgnoreRedial(ip, transportPipe != null)) {
+            OalLog.i(TAG, "Already connected to $ip — ignoring the re-dial from " +
+                    "this handshake rather than tearing down a live session")
+            return
+        }
+        if (existing != null) {
+            if (existingIsActive) {
+                OalLog.i(TAG, "Replacing active connector target " +
+                        "${existing.manualIp ?: "discovery"} with different phone $ip")
+            } else {
+                OalLog.i(TAG, "Replacing a dead connector to dial $ip")
+            }
+        }
+        OalLog.i(TAG, "Companion at $ip — dialling its proxy now (companion is the server)")
+        _wppServer?.stop()
+        _wppServer = null
+        startTcp(manualIp = ip)
+    }
+
+    private fun startTcp(manualIp: String? = null) {
+        OalLog.i(TAG, "Starting TCP connector (hotspot or WPP companion-proxy transport)")
+        synchronized(connectionStartLock) {
+            // Record at the common ownership boundary. WPP restart calls startTcp()
+            // directly, so recording only in dialCompanion() leaves the guard stale.
+            companionDialState.recordStartTcpTarget(manualIp)
+            if (!manualIp.isNullOrBlank()) {
+                OalLog.i(TAG, "Recorded TCP target $manualIp for the live-session re-dial guard")
+            }
+
+            _tcpConnector?.stop()
+            _tcpConnector = null
+            lateinit var connector: TcpConnector
+            connector = TcpConnector(
+                context,
+                scope,
+                onSocketReady = { tcpSocket ->
+                    scope.launch(Dispatchers.IO) {
+                        synchronized(connectionStartLock) {
+                            if (_tcpConnector !== connector) {
+                                OalLog.i(TAG, "Superseded connector delivered a late socket — closing it")
+                                runCatching { tcpSocket.close() }
+                            } else {
+                                OalLog.i(TAG, "TCP socket ready — starting aasdk native session")
+                                handleConnection(tcpSocket)
+                            }
+                        }
+                    }
+                },
+                onConnectFailure = {
+                    synchronized(connectionStartLock) {
+                        if (_tcpConnector === connector) {
+                            // Drive the same reconnectAttempt counter the session-stopped
+                            // path uses, even when TCP never reaches native aasdk.
+                            consecutiveReconnectFailures++
+                            _reconnectAttempt.value = consecutiveReconnectFailures
+                        } else {
+                            OalLog.i(TAG, "Ignoring connect failure from a superseded connector")
+                        }
+                    }
+                },
+            )
+            // WPP owns exactly one interface end-to-end; bind its selected source.
+            if (transportMode == "wpp") {
+                val selectedSourceIpv4 = WppInterfacePolicy.liveIpv4(wppInterfaceName)
+                if (selectedSourceIpv4 == null) {
+                    OalLog.e(TAG, "Selected WPP interface $wppInterfaceName has no live IPv4 — " +
+                            "aborting connector start; no fallback allowed")
+                    connector.stop()
+                    if (_tcpConnector === connector) _tcpConnector = null
+                    _connectionState.value = ConnectionState.DISCONNECTED
+                    return@synchronized
+                }
+                connector.sourceIpv4 = selectedSourceIpv4
+            }
+            // An explicit dial target wins over the configured manual IP.
+            connector.manualIp = manualIp ?: manualIpAddress
+            _tcpConnector = connector
+            connector.start()
+        }
+    }
+
+    /** Device detection lives with the unified projection owner, not the AA session. */
+    var externalUsbTransport: Boolean = false
+
+    fun acceptUsbTransport(pipe: AasdkTransportPipe) = handleUsbConnection(pipe)
+
+    fun detachUsbTransport(pipe: AasdkTransportPipe, retired: () -> Unit) {
+        detachedUsbTransports.add(pipe)
+        scope.launch(Dispatchers.IO) {
+            if (retireDetachedUsbTransport(pipe)) retired()
+        }
     }
 
     private fun startUsb() {
+        if (externalUsbTransport) return
         OalLog.i(TAG, "Starting aasdk session (USB transport)")
         _usbConnectionManager?.stop()
-        _usbConnectionManager = UsbConnectionManager(context, scope) { usbTransportPipe ->
-            scope.launch(Dispatchers.IO) {
-                OalLog.i(TAG, "USB transport ready — starting aasdk native session")
-                handleUsbConnection(usbTransportPipe)
-            }
-        }
+        _usbConnectionManager = UsbConnectionManager(
+            context = context,
+            scope = scope,
+            onTransportReady = { usbTransportPipe ->
+                scope.launch(Dispatchers.IO) {
+                    OalLog.i(TAG, "USB transport ready — starting aasdk native session")
+                    handleUsbConnection(usbTransportPipe)
+                }
+            },
+            onTransportDetached = { usbTransportPipe, retired ->
+                // Revoke synchronously at the manager callback boundary. The
+                // ready callback is queued on IO too; without this marker it can
+                // run after retirement acknowledged and start a detached pipe.
+                detachedUsbTransports.add(usbTransportPipe)
+                scope.launch(Dispatchers.IO) {
+                    if (retireDetachedUsbTransport(usbTransportPipe)) {
+                        retired()
+                    } else {
+                        OalLog.e(TAG, "Detached USB native attempt did not retire — " +
+                                "replacement remains blocked")
+                    }
+                }
+            },
+        )
         _usbConnectionManager?.start()
     }
 
     private fun handleUsbConnection(pipe: AasdkTransportPipe) {
-        _connectionState.value = ConnectionState.CONNECTING
+        synchronized(connectionStartLock) {
+            if (detachedUsbTransports.remove(pipe)) {
+                OalLog.i(TAG, "Queued USB transport was detached before native start — discarding it")
+                pipe.close()
+                return
+            }
+            _connectionState.value = ConnectionState.CONNECTING
+            OalLog.i(TAG, "Starting native aasdk session (USB): " +
+                    "${sdrConfig.videoWidth}x${sdrConfig.videoHeight}")
+            if (onNativeSessionStarting?.invoke() == false) {
+                OalLog.i(TAG, "USB native start rejected by session owner")
+                pipe.close()
+                _connectionState.value = ConnectionState.DISCONNECTED
+                return
+            }
+            transportPipe = pipe
 
-        OalLog.i(TAG, "Starting native aasdk session (USB): ${sdrConfig.videoWidth}x${sdrConfig.videoHeight}")
-
-        transportPipe = pipe
-
-        try {
-            AasdkNative.nativeCreateSession()
-            AasdkNative.nativeStartSession(pipe, this, sdrConfig)
-        } catch (e: Exception) {
-            OalLog.e(TAG, "Native session start failed (USB): ${e.message}")
-            pipe.close()
-            transportPipe = null
-            _connectionState.value = ConnectionState.DISCONNECTED
+            try {
+                nativeSessionGeneration.set(AasdkNative.nativeCreateSession())
+                primeDesiredHeadUnitMuteOnNativeSession()
+                AasdkNative.nativeStartSession(pipe, telemetryCallback(), sdrConfig)
+            } catch (e: Exception) {
+                OalLog.e(TAG, "Native session start failed (USB): ${e.message}")
+                pipe.close()
+                transportPipe = null
+                _connectionState.value = ConnectionState.DISCONNECTED
+            }
         }
     }
 
+    private fun retireDetachedUsbTransport(pipe: AasdkTransportPipe): Boolean =
+        synchronized(connectionStartLock) {
+            if (transportPipe !== pipe) {
+                OalLog.i(TAG, "Ignoring stale USB detach — its native transport is no longer current")
+                return@synchronized true
+            }
+            OalLog.i(TAG, "Active USB pipe detached — closing transport before native stop")
+            explicitStop = true
+            try {
+                transportPipe = NativeTransportTeardown.closePipeBeforeNativeStop(transportPipe) {
+                    AasdkNative.nativeStopSession()
+                }
+                detachedUsbTransports.remove(pipe)
+                _connectionState.value = ConnectionState.DISCONNECTED
+                OalLog.i(TAG, "Detached USB native attempt retired — ready for re-enumeration")
+                true
+            } catch (e: Exception) {
+                OalLog.e(TAG, "Detached USB native retirement failed: ${e.message}")
+                false
+            } finally {
+                explicitStop = false
+            }
+        }
+
     private fun handleConnection(socket: Socket) {
+        synchronized(connectionStartLock) {
         _connectionState.value = ConnectionState.CONNECTING
 
+        // Say goodbye to the phone before replacing a live native session.
+        //
+        // Every teardown on this path logged "stop() closing transport WITHOUT
+        // ByeBye", so the phone kept believing the old session was alive and
+        // refused the new one — about 50 handshakes in 60 seconds with no
+        // reconnection. Save & Reconnect reaches the transport through
+        // connect(), never through SessionManager.reconnect(), which is why a
+        // goodbye added there was never sent.
+        if (transportPipe != null) {
+            OalLog.i(TAG, "Replacing a live session — sending ByeBye first")
+            selfInflictedTeardown = true
+            runCatching { AasdkNative.nativeShutdownGracefully("reconnect", 400) }
+            Thread.sleep(400)
+            // Give the native error that follows our own stop() a moment to be
+            // attributed correctly, then go back to trusting Error 30.
+            scope.launch {
+                kotlinx.coroutines.delay(1500)
+                selfInflictedTeardown = false
+            }
+        }
+
+        try {
+            socket.soTimeout = AasdkTransportPipe.READ_POLL_TIMEOUT_MS
+        } catch (e: Exception) {
+            OalLog.e(TAG, "Cannot bound TCP read for safe teardown: ${e.message}")
+            runCatching { socket.close() }
+            _connectionState.value = ConnectionState.DISCONNECTED
+            return
+        }
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
 
         OalLog.i(TAG, "Starting native aasdk session: ${sdrConfig.videoWidth}x${sdrConfig.videoHeight}")
+        // Re-attach the surface on EVERY native session start, not only when a
+        // decoder is constructed. A transport restart (retry, or a dial from the
+        // Bluetooth handshake) reuses the existing decoder, so the
+        // decoder-created hook never fires — and the reused decoder has no
+        // surface after the old one was destroyed. Measured: video ran at 41fps
+        // for 25s into a decoder with nothing to render to.
+        if (onNativeSessionStarting?.invoke() == false) {
+            OalLog.i(TAG, "TCP native start rejected by session owner")
+            runCatching { socket.close() }
+            _connectionState.value = ConnectionState.DISCONNECTED
+            return
+        }
 
         transportPipe = AasdkTransportPipe(input, output)
 
         try {
-            AasdkNative.nativeCreateSession()
-            AasdkNative.nativeStartSession(transportPipe!!, this, sdrConfig)
+            nativeSessionGeneration.set(AasdkNative.nativeCreateSession())
+            primeDesiredHeadUnitMuteOnNativeSession()
+            AasdkNative.nativeStartSession(transportPipe!!, telemetryCallback(), sdrConfig)
         } catch (e: Exception) {
             OalLog.e(TAG, "Native session start failed: ${e.message}")
             transportPipe?.close()
             transportPipe = null
             _connectionState.value = ConnectionState.DISCONNECTED
         }
+        }
+    }
+
+    /**
+     * Queue a ByeBye to the phone. Returns immediately; the native side sends the
+     * frame and then tears the transport down on its own worker once the phone
+     * acknowledges or [timeoutMs] elapses.
+     *
+     * Marks the stop as explicit so the reconnect logic treats the resulting
+     * disconnect as intentional rather than a dropout to be recovered from.
+     */
+    fun shutdownGracefully(reason: String, timeoutMs: Int) {
+        explicitStop = true
+        OalLog.i(TAG, "Graceful shutdown requested (reason=$reason, timeout=${timeoutMs}ms)")
+        cancelPendingReconnect("graceful shutdown")
+        AasdkNative.nativeShutdownGracefully(reason, timeoutMs)
     }
 
     fun stop() {
+        beginEvTelemetryGeneration()
+        closeAudioLifecycle()
         explicitStop = true
         OalLog.i(TAG, "Stopping aasdk session")
-        _tcpConnector?.stop()
-        _tcpConnector = null
-        _usbConnectionManager?.stop()
-        _usbConnectionManager = null
-        AasdkNative.nativeStopSession()
-        transportPipe?.close()
-        transportPipe = null
+        cancelPendingReconnect("explicit stop")
+        synchronized(connectionStartLock) {
+            _tcpConnector?.stop()
+            _tcpConnector = null
+            _wppServer?.stop()
+            _wppServer = null
+            _usbConnectionManager?.stop()
+            _usbConnectionManager = null
+            transportPipe = NativeTransportTeardown.closePipeBeforeNativeStop(transportPipe) {
+                OalLog.i(TAG, "Transport pipe closed — stopping native session")
+                AasdkNative.nativeStopSession()
+                OalLog.i(TAG, "Native session stop completed after transport close")
+            }
+        }
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
@@ -225,27 +765,59 @@ class AasdkSession(
      * is restarted.
      */
     fun forceReconnect(reason: String) {
-        OalLog.w(TAG, "Force reconnect: $reason")
-        // Treat the upcoming nativeStopSession() as an explicit stop so the
-        // onSessionStopped handler doesn't schedule its own auto-reconnect 3s
-        // later — we're doing the restart ourselves immediately. Without this
-        // both reconnects race and one fails with "Native session start failed".
-        explicitStop = true
-        _tcpConnector?.stop()
-        _tcpConnector = null
-        _usbConnectionManager?.stop()
-        _usbConnectionManager = null
-        AasdkNative.nativeStopSession()
-        transportPipe?.close()
-        transportPipe = null
-        _connectionState.value = ConnectionState.DISCONNECTED
-        // Now clear the explicitStop flag so the freshly-started session can
-        // auto-reconnect normally if its connection later dies.
-        explicitStop = false
-        // Restart transport.
-        when (transportMode) {
-            "usb" -> startUsb()
-            else -> startTcp()
+        if (!forceReconnectGate.tryStart()) {
+            OalLog.i(TAG, "Force reconnect already in flight — ignoring duplicate: $reason")
+            return
+        }
+        try {
+            OalLog.w(TAG, "Force reconnect: $reason")
+            // Treat the upcoming nativeStopSession() as an explicit stop so the
+            // onSessionStopped handler doesn't schedule its own auto-reconnect 3s
+            // later — we're doing the restart ourselves immediately. Without this
+            // both reconnects race and one fails with "Native session start failed".
+            explicitStop = true
+            cancelPendingReconnect("force reconnect")
+            synchronized(connectionStartLock) {
+                _tcpConnector?.stop()
+                _tcpConnector = null
+                _wppServer?.stop()
+                _wppServer = null
+                _usbConnectionManager?.stop()
+                _usbConnectionManager = null
+                transportPipe = NativeTransportTeardown.closePipeBeforeNativeStop(transportPipe) {
+                    OalLog.i(TAG, "Transport pipe closed — stopping native session")
+                    AasdkNative.nativeStopSession()
+                    OalLog.i(TAG, "Native session stop completed after transport close")
+                }
+            }
+            _connectionState.value = ConnectionState.DISCONNECTED
+            // Now clear the explicitStop flag so the freshly-started session can
+            // auto-reconnect normally if its connection later dies.
+            explicitStop = false
+            // Restart transport.
+            when (transportMode) {
+                "usb" -> startUsb()
+                "wpp" -> startWpp(recovery = true)
+                else -> {
+                    // Same reason as the retry path: without the known address this
+                    // falls through to the gateway heuristic and dials the house
+                    // router.
+                    val known = com.openautolink.app.transport.bluetooth
+                        .AaWirelessBtControl.withIdentityValidatedCompanion { address ->
+                            startTcp(manualIp = address)
+                        }
+                    if (known == null) startTcp(manualIp = null)
+                }
+            }
+        } finally {
+            explicitStop = false
+            // Keep the gate through the native teardown/start overlap, then allow
+            // a genuinely later recovery request. This also prevents a surface,
+            // wake and stall trigger from stacking synchronous native restarts.
+            scope.launch {
+                delay(FORCE_RECONNECT_GUARD_MS)
+                forceReconnectGate.finish()
+            }
         }
     }
 
@@ -262,6 +834,9 @@ class AasdkSession(
     fun sendKeyEvent(keyCode: Int, isDown: Boolean) {
         AasdkNative.nativeSendKeyEvent(keyCode, isDown)
     }
+
+    fun sendKeyPress(keyCode: Int, expectedNativeGeneration: Long): Boolean =
+        AasdkNative.nativeSendKeyPress(keyCode, expectedNativeGeneration)
 
     fun sendGpsLocation(lat: Double, lon: Double, alt: Double,
                         speed: Float, bearing: Float, timestampMs: Long) {
@@ -303,13 +878,64 @@ class AasdkSession(
         AasdkNative.nativeRequestKeyframe()
     }
 
+    /**
+     * Mirrors AAOS stream mute state into AA so phone apps can react
+     * (e.g., pause/resume on mute/unmute).
+     */
+    fun setHeadUnitMuted(muted: Boolean): Boolean {
+        synchronized(headUnitMuteLock) {
+            desiredHeadUnitMuted = muted
+            val generation = nativeSessionGeneration.get()
+            return generation != 0L && AasdkNative.nativeSetHeadUnitMuted(muted, generation)
+        }
+    }
+
+    fun primeHeadUnitMuted(muted: Boolean): Boolean {
+        synchronized(headUnitMuteLock) {
+            desiredHeadUnitMuted = muted
+            val generation = nativeSessionGeneration.get()
+            return generation != 0L && AasdkNative.nativePrimeHeadUnitMuted(muted, generation)
+        }
+    }
+
+    private fun primeDesiredHeadUnitMuteOnNativeSession() {
+        synchronized(headUnitMuteLock) {
+            desiredHeadUnitMuted?.let {
+                AasdkNative.nativePrimeHeadUnitMuted(it, nativeSessionGeneration.get())
+            }
+        }
+    }
+
+    /**
+     * Invoked when the phone subscribes to a sensor type, so the owner
+     * (SessionManager) can push current vehicle state immediately instead of
+     * waiting for a VHAL change event that a parked car never produces.
+     * See issue #61.
+     */
+    @Volatile var onSensorSubscribedListener: ((Int) -> Unit)? = null
+
     // -- AasdkSessionCallback (called from native thread → dispatch to flows) --
 
     override fun onSessionStarted() {
         OalLog.i(TAG, "AA session started (native)")
+        // The outcome line. Everything before this is intent; this says the
+        // session actually came up, which is what a log reader needs to see.
+        OalLog.i(TAG, "CONNECT SUMMARY: result=session started — " +
+                "video should follow within a few seconds")
+        com.openautolink.app.wake.PreWakeMonitor.reportSessionReady("native-session-started")
+        // Cancel any pending auto-reconnect timer: this session is now healthy,
+        // so a leftover retry from an earlier teardown must NOT fire and restart
+        // the transport underneath us (the deep-sleep reconnect-storm root cause).
+        cancelPendingReconnect("session started")
         consecutiveReconnectFailures = 0
         _reconnectAttempt.value = 0
         lastFailureWasProtocolError = false
+        // (A) Reset frame-flow counters so each session's video trace is clean.
+        vfWindowStartMs = 0L
+        vfFrameCount = 0
+        vfKeyframeCount = 0
+        vfByteCount = 0L
+        vfLastFrameMs = 0L
         scope.launch {
             _connectionState.value = ConnectionState.CONNECTED
             _controlMessages.emit(ControlMessage.PhoneConnected(phoneName = "", phoneType = "wireless"))
@@ -318,6 +944,7 @@ class AasdkSession(
 
     override fun onSessionStopped(reason: String) {
         OalLog.i(TAG, "AA session stopped: $reason")
+        _vehicleEnergyForecast.value = null
         // Clean up dead transport
         transportPipe?.close()
         transportPipe = null
@@ -331,39 +958,79 @@ class AasdkSession(
             explicitStop = true
         }
 
-        scope.launch {
-            _connectionState.value = ConnectionState.DISCONNECTED
-            _controlMessages.emit(ControlMessage.PhoneDisconnected(reason = reason))
+        // Auto-reconnect if this wasn't an explicit stop (e.g., car sleep/wake,
+        // phone disconnect). Restart the transport connector after a delay so it
+        // retries connecting once WiFi comes back.
+        //
+        // Single-flight: cancel any already-pending retry before arming a new
+        // one, and track this coroutine in [reconnectJob] so a later
+        // onSessionStarted() can cancel it. Without this, several rapid
+        // teardowns during a deep-sleep wake each armed an independent timer;
+        // leftover timers then restarted the transport on top of a healthy
+        // session → reconnect storm (0.1.363 log 2026-07-19).
+        if (!explicitStop) {
+            consecutiveReconnectFailures++
+            _reconnectAttempt.value = consecutiveReconnectFailures
 
-            // Auto-reconnect if this wasn't an explicit stop (e.g., car sleep/wake,
-            // phone disconnect). Restart the transport connector after a delay so it
-            // retries connecting once WiFi comes back.
-            if (!explicitStop) {
-                consecutiveReconnectFailures++
-                _reconnectAttempt.value = consecutiveReconnectFailures
+            // Exponential backoff: 3s base, longer if protocol error (phone
+            // needs time to tear down old SSL session). Cap at 30s.
+            val baseDelayMs = if (lastFailureWasProtocolError) 5000L else 3000L
+            val backoffMs = (baseDelayMs * (1L shl (consecutiveReconnectFailures - 1).coerceAtMost(3)))
+                .coerceAtMost(30_000L)
+            OalLog.i(TAG, "Session died unexpectedly — retry #$consecutiveReconnectFailures in ${backoffMs}ms" +
+                if (lastFailureWasProtocolError) " (protocol error, extended backoff)" else "")
+            lastFailureWasProtocolError = false
 
-                // Exponential backoff: 3s base, longer if protocol error (phone
-                // needs time to tear down old SSL session). Cap at 30s.
-                val baseDelayMs = if (lastFailureWasProtocolError) 5000L else 3000L
-                val backoffMs = (baseDelayMs * (1L shl (consecutiveReconnectFailures - 1).coerceAtMost(3)))
-                    .coerceAtMost(30_000L)
-                OalLog.i(TAG, "Session died unexpectedly — retry #$consecutiveReconnectFailures in ${backoffMs}ms" +
-                    if (lastFailureWasProtocolError) " (protocol error, extended backoff)" else "")
-                lastFailureWasProtocolError = false
+            // Recovery owns SDP refresh at the transport-restart boundary below.
+            // Doing it here as well produced two refreshes for one failure and let
+            // the second handshake replace the session created by the first.
+
+            cancelPendingReconnect("superseded by newer teardown")
+            val job = scope.launch {
+                _connectionState.value = ConnectionState.DISCONNECTED
+                _controlMessages.emit(ControlMessage.PhoneDisconnected(reason = reason))
 
                 kotlinx.coroutines.delay(backoffMs)
-                if (!explicitStop) {
+                // Guard: if a session already reconnected while we waited (the
+                // CONNECTED guard) or an explicit stop landed, do NOT restart —
+                // restarting would tear down a working session.
+                if (explicitStop) {
+                    OalLog.i(TAG, "Pending reconnect aborted (explicit stop)")
+                } else if (_connectionState.value == ConnectionState.CONNECTED) {
+                    OalLog.i(TAG, "Pending reconnect skipped (already CONNECTED)")
+                } else {
                     OalLog.i(TAG, "Restarting transport connector")
                     when (transportMode) {
                         "usb" -> startUsb()
-                        else -> startTcp()
+                        "wpp" -> startWpp(recovery = true)
+                        else -> {
+                            // Keep the companion's address on a retry.
+                            //
+                            // Without it startTcp() falls through to the gateway
+                            // heuristic, which on a head unit sitting on home
+                            // WiFi means repeatedly dialling the house router:
+                            //     Connecting to 192.168.0.1:5277 (gateway)  x10
+                            // The companion is never at the gateway in WPP mode.
+                            val known = com.openautolink.app.transport.bluetooth
+                                .AaWirelessBtControl.withIdentityValidatedCompanion { address ->
+                                    startTcp(manualIp = address)
+                                }
+                            if (known == null) startTcp(manualIp = null)
+                        }
                     }
                 }
+            }
+            synchronized(reconnectLock) { reconnectJob = job }
+        } else {
+            scope.launch {
+                _connectionState.value = ConnectionState.DISCONNECTED
+                _controlMessages.emit(ControlMessage.PhoneDisconnected(reason = reason))
             }
         }
     }
 
     override fun onVideoFrame(data: ByteArray, timestampUs: Long, width: Int, height: Int, flags: Int) {
+        recordVideoFrameFlow(data.size, flags)
         val frame = VideoFrame(
             width = width,
             height = height,
@@ -374,20 +1041,46 @@ class AasdkSession(
         _videoFrames.tryEmit(frame)
     }
 
+    /**
+     * (A) Frame-flow diagnostic. Accumulates inbound frames and emits a
+     * DiagnosticLog summary at most every [vfLogIntervalMs]. The gap-since-last
+     * frame is the key signal: during a black-video gap this shows whether the
+     * phone's encoder is still sending bytes (P-frames, no IDR) or is silent.
+     * Called on the native io thread; cheap and lock-free (single producer).
+     */
+    private fun recordVideoFrameFlow(size: Int, flags: Int) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val isKeyframe = (flags and 0x0001) != 0
+        val gap = if (vfLastFrameMs == 0L) 0L else now - vfLastFrameMs
+        vfLastFrameMs = now
+        if (vfWindowStartMs == 0L) vfWindowStartMs = now
+        vfFrameCount++
+        if (isKeyframe) vfKeyframeCount++
+        vfByteCount += size
+        val elapsed = now - vfWindowStartMs
+        // Flush a summary every interval, or immediately after a >1s starvation
+        // gap between frames (so a stall is captured even at low frame rates).
+        if (elapsed >= vfLogIntervalMs || gap > 1000L) {
+            val kbps = if (elapsed > 0) (vfByteCount * 8 / elapsed) else 0
+            com.openautolink.app.diagnostics.DiagnosticLog.i(
+                "vflow",
+                "frames=$vfFrameCount idr=$vfKeyframeCount bytes=$vfByteCount " +
+                    "~${kbps}kbps window=${elapsed}ms maxGap=${gap}ms"
+            )
+            vfWindowStartMs = now
+            vfFrameCount = 0
+            vfKeyframeCount = 0
+            vfByteCount = 0L
+        }
+    }
+
     override fun onVideoCodecConfigured(codecType: Int) {
         OalLog.i(TAG, "Phone negotiated codec type: $codecType")
         _negotiatedCodecType.value = codecType
     }
 
     override fun onAudioFrame(data: ByteArray, purpose: Int, sampleRate: Int, channels: Int) {
-        val audioPurpose = when (purpose) {
-            0 -> AudioPurpose.MEDIA
-            1 -> AudioPurpose.NAVIGATION
-            2 -> AudioPurpose.ALERT
-            3 -> AudioPurpose.ASSISTANT
-            4 -> AudioPurpose.PHONE_CALL
-            else -> AudioPurpose.MEDIA
-        }
+        val audioPurpose = audioPurposeFromWire(purpose)
         val frame = AudioFrame(
             direction = AudioFrame.DIRECTION_PLAYBACK,
             data = data,
@@ -398,6 +1091,70 @@ class AasdkSession(
         _audioFrames.tryEmit(frame)
     }
 
+    override fun onAudioStart(purpose: Int, sampleRate: Int, channels: Int) {
+        queueAudioLifecycle(
+            ControlMessage.AudioStart(
+                purpose = audioPurposeFromWire(purpose),
+                sampleRate = sampleRate,
+                channels = channels,
+            ),
+        )
+    }
+
+    override fun onAudioStop(purpose: Int) {
+        queueAudioLifecycle(ControlMessage.AudioStop(audioPurposeFromWire(purpose)))
+    }
+
+    private fun queueAudioLifecycle(message: ControlMessage) {
+        val purpose = when (message) {
+            is ControlMessage.AudioStart -> message.purpose
+            is ControlMessage.AudioStop -> message.purpose
+            else -> return
+        }
+        val accepted = synchronized(audioLifecycleLock) {
+            if (audioLifecycleClosed.get()) {
+                false
+            } else {
+                pendingAudioLifecycle.offer(message)
+                if (audioLifecycleSignals.trySend(Unit).isFailure) {
+                    pendingAudioLifecycle.remove(message)
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+        if (!accepted) {
+            com.openautolink.app.diagnostics.DiagnosticLog.e(
+                "audio",
+                "Audio lifecycle control rejected: ${message::class.simpleName} purpose=$purpose",
+            )
+        }
+    }
+
+    private fun closeAudioLifecycle() {
+        synchronized(audioLifecycleLock) {
+            if (!audioLifecycleClosed.compareAndSet(false, true)) return
+            pendingAudioLifecycle.clear()
+            audioLifecycleSignals.close()
+        }
+        audioLifecycleJob.cancel()
+        com.openautolink.app.diagnostics.DiagnosticLog.i(
+            "audio",
+            "Audio lifecycle delivery retired: pending=0 consumerCancelled=true",
+        )
+    }
+
+    private fun audioPurposeFromWire(purpose: Int): AudioPurpose =
+        when (purpose) {
+            0 -> AudioPurpose.MEDIA
+            1 -> AudioPurpose.NAVIGATION
+            2 -> AudioPurpose.ALERT
+            3 -> AudioPurpose.ASSISTANT
+            4 -> AudioPurpose.PHONE_CALL
+            else -> AudioPurpose.MEDIA
+        }
+
     override fun onMicRequest(open: Boolean) {
         scope.launch {
             if (open) _controlMessages.emit(ControlMessage.MicStart(sampleRate = 16000))
@@ -406,9 +1163,24 @@ class AasdkSession(
     }
 
     override fun onNavigationStatus(status: Int) {
+        val meaning = NavigationStatusSemantics.fromWire(status)
+        val recorder = com.openautolink.app.diagnostics.EvTelemetryRecorder.instance
+        recorder.event(evTelemetryToken, "navigation_status", mapOf(
+            "status" to status,
+            "statusName" to meaning.name,
+        ))
+        when (meaning.routeAction) {
+            NavigationRouteAction.ACTIVATE -> recorder.navigationLifecycle(evTelemetryToken, active = true)
+            NavigationRouteAction.REROUTE -> recorder.navigation(evTelemetryToken, null, reroute = true)
+            NavigationRouteAction.CLEAR -> {
+                recorder.navigationLifecycle(evTelemetryToken, active = false)
+                recorder.navigation(evTelemetryToken, null)
+            }
+        }
         scope.launch {
-            com.openautolink.app.diagnostics.DiagnosticLog.i("nav", "Status: $status (${if (status == 1) "ACTIVE" else "INACTIVE"})")
-            if (status != 1) { // not ACTIVE
+            com.openautolink.app.diagnostics.DiagnosticLog.i("nav", "Status: $status (${meaning.name})")
+            if (meaning.routeAction != NavigationRouteAction.ACTIVATE) {
+                _vehicleEnergyForecast.value = null
                 _controlMessages.emit(ControlMessage.NavStateClear)
             }
         }
@@ -452,6 +1224,11 @@ class AasdkSession(
         timeToArrivalSeconds: Long, destDistanceMeters: Int,
         destDistDisplay: String?, destDistUnit: String?
     ) {
+        // Capture before any coroutine/collector queue: consent and route belong to receipt.
+        com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.navigation(evTelemetryToken,
+            ControlMessage.NavState(maneuver, distanceMeters, road, etaSeconds,
+                destination = destination, destDistanceMeters = destDistanceMeters.takeIf { it > 0 },
+                timeToArrivalSeconds = timeToArrivalSeconds.takeIf { it > 0 }))
         scope.launch {
             val iconBase64 = iconPng?.let { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) }
             val parsedLanes = parseLanesString(lanes)
@@ -476,6 +1253,54 @@ class AasdkSession(
                 destDistanceUnit = destDistUnit
             ))
         }
+    }
+
+    override fun onVehicleEnergyForecast(
+        nextStopDistanceMeters: Int,
+        nextStopArrivalEnergyWh: Int,
+        nextStopTimeSeconds: Int,
+        distanceToEmptyMeters: Int,
+        distanceToEmptyEnergyWh: Int,
+        distanceToEmptyTimeSeconds: Int,
+        forecastQuality: Int,
+        minimumDepartureEnergyWh: Int,
+        maximumRatedPowerWatts: Int,
+        estimatedChargingTimeSeconds: Int,
+    ) {
+        val receivedForecast = VehicleEnergyForecast(
+            energyAtNextStop = if (nextStopArrivalEnergyWh >= 0) {
+                EnergyAtDistance(
+                    nextStopDistanceMeters,
+                    nextStopArrivalEnergyWh,
+                    nextStopTimeSeconds,
+                )
+            } else null,
+            distanceToEmpty = if (distanceToEmptyMeters >= 0) {
+                EnergyAtDistance(
+                    distanceToEmptyMeters,
+                    distanceToEmptyEnergyWh,
+                    distanceToEmptyTimeSeconds,
+                )
+            } else null,
+            forecastQuality = forecastQuality,
+            nextChargingStop = if (maximumRatedPowerWatts >= 0 || minimumDepartureEnergyWh >= 0) {
+                ChargingStationDetails(
+                    minimumDepartureEnergyWh,
+                    maximumRatedPowerWatts,
+                    estimatedChargingTimeSeconds,
+                )
+            } else null,
+            receivedAtElapsedMs = SystemClock.elapsedRealtime(),
+        )
+        com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.forecast(evTelemetryToken, receivedForecast)
+        com.openautolink.app.diagnostics.EvContributionService.onForecast(receivedForecast)
+        _vehicleEnergyForecast.value = receivedForecast
+        com.openautolink.app.diagnostics.DiagnosticLog.i(
+            "vem",
+            "Maps forecast received: arrival=${nextStopArrivalEnergyWh}Wh " +
+                "distance=${nextStopDistanceMeters}m quality=$forecastQuality " +
+                "charge=${maximumRatedPowerWatts}W",
+        )
     }
 
     /**
@@ -562,7 +1387,14 @@ class AasdkSession(
         }
         // Flag protocol/handshake errors so reconnect uses extended backoff.
         // AASDK Error 30 = SSL handshake rejected (phone still holds old session).
-        if ("AASDK Error: 30" in message) {
+        //
+        // But not when WE caused it. Replacing a live session in
+        // handleConnection() tears down the old transport, and the native layer
+        // reports that as Error 30 milliseconds later — indistinguishable from a
+        // genuine rejection. Treating our own teardown as a protocol failure
+        // escalated the backoff to 5s, 10s, 20s, 30s during the 08:21-08:24 loop,
+        // punishing a session that had nothing wrong with it.
+        if ("AASDK Error: 30" in message && !selfInflictedTeardown) {
             lastFailureWasProtocolError = true
         }
         // Only emit at most once per second (matches the log coalescing). Auto-reconnect
@@ -572,6 +1404,27 @@ class AasdkSession(
             scope.launch {
                 _controlMessages.emit(ControlMessage.Error(code = -1, message = message))
             }
+        }
+    }
+
+    override fun onNativeLog(level: Int, tag: String, message: String) {
+        if (tag == "vem") com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.nativeModel(evTelemetryToken, tag, message)
+        when (level) {
+            0 -> com.openautolink.app.diagnostics.DiagnosticLog.d(tag, message)
+            2 -> com.openautolink.app.diagnostics.DiagnosticLog.w(tag, message)
+            3 -> com.openautolink.app.diagnostics.DiagnosticLog.e(tag, message)
+            else -> com.openautolink.app.diagnostics.DiagnosticLog.i(tag, message)
+        }
+    }
+
+    override fun onSensorSubscribed(sensorType: Int) {
+        com.openautolink.app.diagnostics.DiagnosticLog.i(
+            "vhal", "phone subscribed sensor type=$sensorType — pushing current state"
+        )
+        try {
+            onSensorSubscribedListener?.invoke(sensorType)
+        } catch (t: Throwable) {
+            OalLog.w(TAG, "onSensorSubscribed($sensorType): ${t.message}")
         }
     }
 }

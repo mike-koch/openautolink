@@ -24,7 +24,7 @@ object AasdkNative {
 
     /** Create a new native aasdk session. Must be called before start. */
     @JvmStatic
-    external fun nativeCreateSession()
+    external fun nativeCreateSession(): Long
 
     /**
      * Start the AA session over the given transport pipe.
@@ -43,6 +43,17 @@ object AasdkNative {
     @JvmStatic
     external fun nativeStopSession()
 
+    /**
+     * Send a ByeBye to the phone, then tear the session down.
+     *
+     * Use whenever the disconnect is EXPECTED (ignition off, user exit) so the
+     * phone is told the head unit is leaving instead of discovering it when its
+     * ~9s ping watchdog fires. Returns immediately; teardown completes on a
+     * native worker once the ByeBye resolves or [timeoutMs] elapses.
+     */
+    @JvmStatic
+    external fun nativeShutdownGracefully(reason: String, timeoutMs: Int)
+
     // -- Input (app → phone) --
 
     @JvmStatic
@@ -57,6 +68,10 @@ object AasdkNative {
 
     @JvmStatic
     external fun nativeSendKeyEvent(keyCode: Int, isDown: Boolean)
+
+    /** Queue one complete down/up media-key press on the current native session. */
+    @JvmStatic
+    external fun nativeSendKeyPress(keyCode: Int, expectedNativeGeneration: Long): Boolean
 
     @JvmStatic
     external fun nativeSendGpsLocation(
@@ -122,6 +137,22 @@ object AasdkNative {
 
     @JvmStatic
     external fun nativeRequestKeyframe()
+
+    /**
+     * Notify native aasdk when the head unit media stream mute state changes.
+     * Native maps this to unsolicited audio-focus loss/gain for the phone.
+     */
+    @JvmStatic
+    external fun nativeSetHeadUnitMuted(
+        muted: Boolean,
+        expectedNativeGeneration: Long,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativePrimeHeadUnitMuted(
+        muted: Boolean,
+        expectedNativeGeneration: Long,
+    ): Boolean
 
     @JvmStatic
     external fun nativeIsStreaming(): Boolean

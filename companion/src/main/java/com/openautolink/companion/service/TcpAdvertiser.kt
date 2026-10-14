@@ -2,10 +2,19 @@ package com.openautolink.companion.service
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import com.openautolink.companion.connection.AaProxy
 import com.openautolink.companion.diagnostics.CompanionLog
+import com.openautolink.companion.diagnostics.PhoneWppDiagnostics
+import com.openautolink.companion.diagnostics.PhoneWppStage
+import com.openautolink.companion.network.CarNetworkMonitor
+import com.openautolink.companion.network.ListenerBindingGenerations
+import com.openautolink.companion.network.ListenerBindingTicket
+import com.openautolink.companion.network.ProcessNetworkBinding
+import com.openautolink.companion.network.ProcessNetworkRestoreException
 import com.openautolink.companion.trigger.TransparentTriggerActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +50,11 @@ class TcpAdvertiser(
         private const val TAG = "OAL_TcpAdv"
         const val PORT = 5277
         /**
+         * Reserved phone-local AA proxy endpoint advertised during AP-only bootstrap.
+         * The car mirrors this as OalProtocol.WPP_PROXY_PORT.
+         */
+        const val WPP_PROXY_PORT = 5280
+        /**
          * Dedicated single-purpose port for the identity probe. The companion
          * answers `OAL?\n` with `OAL!{phone_id}\t{friendly_name}\n`. Used by
          * the car's subnet sweep + last-known-IP fallback when mDNS is
@@ -67,9 +81,30 @@ class TcpAdvertiser(
         private const val BIND_RETRY_MAX = 10
         /** Delay between bind retries (ms). 10 retries × 300ms = 3s max wait. */
         private const val BIND_RETRY_DELAY_MS = 300L
+
+        /**
+         * Consecutive unexpected bridge breaks before we stop re-inviting AA and just
+         * wait for the car to re-dial. Prevents the ~100ms hot loop observed when the
+         * car leaves the network mid-session.
+         */
+        private const val MAX_BRIDGE_RELAUNCHES = 5
+        /** First backoff step; doubles each attempt (250/500/1000/2000/4000ms). */
+        private const val BRIDGE_RELAUNCH_BASE_MS = 250L
+        /** Ceiling for the bridge-relaunch backoff. */
+        private const val BRIDGE_RELAUNCH_MAX_MS = 4_000L
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val connectivityManager =
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val processNetworkBinding = ProcessNetworkBinding<Network>(
+        currentNetwork = connectivityManager::getBoundNetworkForProcess,
+        bindProcess = connectivityManager::bindProcessToNetwork,
+        warning = { message -> CompanionLog.e(TAG, message) },
+    )
+    private val listenerGenerations = ListenerBindingGenerations<Network>()
+    private val listenerPublicationLock = Any()
+    private var carNetworkMonitor: CarNetworkMonitor? = null
     private var serverSocket: ServerSocket? = null
     private var identityServerSocket: ServerSocket? = null
     private var udpDiscoverySocket: java.net.DatagramSocket? = null
@@ -78,6 +113,12 @@ class TcpAdvertiser(
     private var nsdManager: NsdManager? = null
     private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
     private var aaConnectWatchdog: Job? = null
+
+    /** Debounce job for re-inviting AA after an unexpected bridge break. */
+    private var bridgeRelaunchJob: Job? = null
+
+    /** Consecutive unexpected bridge breaks; drives the relaunch backoff + cap. */
+    private var bridgeRelaunchAttempts = 0
 
     @Volatile
     private var isRunning = false
@@ -93,46 +134,168 @@ class TcpAdvertiser(
         if (isRunning) return
         isRunning = true
         CompanionLog.i(TAG, "Starting TCP server on port $PORT")
+        replaceCarFacingListeners(null)
+        carNetworkMonitor = CarNetworkMonitor(
+            context = context,
+            onSelectedNetworkChanged = { network -> replaceCarFacingListeners(network) },
+        ).also { it.start() }
+    }
 
+    /** Supplies the exact network returned by CarWifiManager, or clears that preference. */
+    fun updateCarNetwork(network: Network?) {
+        carNetworkMonitor?.prefer(network)
+    }
+
+    /**
+     * Replaces only ports 5277-5279. The localhost proxy, accepted car socket,
+     * bridge, watchdogs, and recovery jobs deliberately remain owned by this
+     * TcpAdvertiser instance.
+     */
+    private fun replaceCarFacingListeners(
+        network: Network?,
+        rollbackOnFailure: Boolean = true,
+    ) {
+        val ticket = listenerGenerations.replaceWith(network) ?: return
+        synchronized(listenerPublicationLock) {
+            closeCarFacingListeners()
+            unregisterNsd()
+        }
         scope.launch {
             try {
-                // Retry bind briefly to handle EADDRINUSE race when the service
-                // is restarted quickly (e.g. BT reconnect triggers start within
-                // milliseconds of the previous stop). The OS may not have released
-                // the port yet even though we called serverSocket.close().
-                val server = ServerSocket()
-                server.reuseAddress = true
-                var bindAttempt = 0
-                while (true) {
-                    try {
-                        server.bind(InetSocketAddress(PORT))
-                        break
-                    } catch (e: java.net.BindException) {
-                        bindAttempt++
-                        if (bindAttempt >= BIND_RETRY_MAX) throw e
-                        CompanionLog.w(TAG, "Port $PORT in use, retrying in ${BIND_RETRY_DELAY_MS}ms (attempt $bindAttempt/$BIND_RETRY_MAX)")
-                        delay(BIND_RETRY_DELAY_MS)
+                val listeners = createCarFacingListeners(ticket.target)
+                val published = synchronized(listenerPublicationLock) {
+                    if (!isRunning || !listenerGenerations.owns(ticket)) {
+                        false
+                    } else {
+                        serverSocket = listeners.main
+                        identityServerSocket = listeners.identity
+                        udpDiscoverySocket = listeners.discovery
+                        registerNsd(ticket.target)
+                        true
                     }
                 }
-                serverSocket = server
-                CompanionLog.i(TAG, "Listening on 0.0.0.0:$PORT")
+                if (!published) {
+                    listeners.close()
+                    return@launch
+                }
+                CompanionLog.i(
+                    TAG,
+                    if (ticket.target != null) {
+                        "Car-facing listeners bound to selected WiFi network"
+                    } else {
+                        "Car-facing listeners using default routing"
+                    },
+                )
+                PhoneWppDiagnostics.record(PhoneWppStage.TCP_LISTENING)
+                startMainServer(ticket, listeners.main)
+                startIdentityServer(ticket, listeners.identity)
+                startUdpDiscoveryServer(ticket, listeners.discovery)
+            } catch (e: Exception) {
+                if (isRunning && listenerGenerations.owns(ticket)) {
+                    PhoneWppDiagnostics.record(PhoneWppStage.TCP_LISTEN_FAILED)
+                    CompanionLog.e(TAG, "Car-facing listener bind failed: ${e.message}")
+                    if (rollbackOnFailure && e !is ProcessNetworkRestoreException &&
+                        ticket.previousTarget != ticket.target
+                    ) {
+                        CompanionLog.w(TAG, "Restoring previous car-facing listener binding")
+                        replaceCarFacingListeners(ticket.previousTarget, rollbackOnFailure = false)
+                    }
+                }
+            }
+        }
+    }
 
-                registerNsd()
-                startIdentityServer()
-                startUdpDiscoveryServer()
+    private fun closeCarFacingListeners() {
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        runCatching { identityServerSocket?.close() }
+        identityServerSocket = null
+        runCatching { udpDiscoverySocket?.close() }
+        udpDiscoverySocket = null
+    }
 
-                while (isRunning) {
+    private suspend fun createCarFacingListeners(network: Network?): CarFacingListeners {
+        var bindAttempt = 0
+        while (true) {
+            try {
+                return processNetworkBinding.withNetwork(
+                    targetNetwork = network,
+                    onUnrestored = CarFacingListeners::close,
+                ) {
+                    createCarFacingListenersOnce()
+                }
+            } catch (e: java.net.BindException) {
+                bindAttempt++
+                if (bindAttempt >= BIND_RETRY_MAX) throw e
+                CompanionLog.w(
+                    TAG,
+                    "Listener port in use, retrying in ${BIND_RETRY_DELAY_MS}ms " +
+                        "(attempt $bindAttempt/$BIND_RETRY_MAX)",
+                )
+                delay(BIND_RETRY_DELAY_MS)
+            }
+        }
+    }
+
+    private fun createCarFacingListenersOnce(): CarFacingListeners {
+        var main: ServerSocket? = null
+        var identity: ServerSocket? = null
+        var discovery: java.net.DatagramSocket? = null
+        try {
+            main = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(PORT))
+            }
+            identity = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(IDENTITY_PORT))
+            }
+            discovery = java.net.DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                bind(InetSocketAddress(UDP_DISCOVERY_PORT))
+            }
+            return CarFacingListeners(main, identity, discovery)
+        } catch (e: Exception) {
+            runCatching { main?.close() }
+            runCatching { identity?.close() }
+            runCatching { discovery?.close() }
+            throw e
+        }
+    }
+
+    private fun startMainServer(ticket: ListenerBindingTicket<Network>, server: ServerSocket) {
+        scope.launch {
+            try {
+                while (isRunning && listenerGenerations.owns(ticket)) {
                     val carSocket = server.accept()
+                    if (!listenerGenerations.owns(ticket)) {
+                        runCatching { carSocket.close() }
+                        break
+                    }
+                    PhoneWppDiagnostics.record(PhoneWppStage.CAR_SOCKET)
                     val remoteIp = carSocket.inetAddress?.hostAddress ?: "unknown"
                     CompanionLog.i(TAG, "Car connected from $remoteIp")
                     stateListener.onConnecting()
                     handleCarConnection(carSocket)
                 }
             } catch (e: Exception) {
-                if (isRunning) {
+                if (isRunning && listenerGenerations.owns(ticket)) {
                     CompanionLog.e(TAG, "TCP server error: ${e.message}")
                 }
             }
+        }
+    }
+
+    private data class CarFacingListeners(
+        val main: ServerSocket,
+        val identity: ServerSocket,
+        val discovery: java.net.DatagramSocket,
+    ) {
+        fun close() {
+            runCatching { main.close() }
+            runCatching { identity.close() }
+            runCatching { discovery.close() }
         }
     }
 
@@ -148,6 +311,44 @@ class TcpAdvertiser(
      * launch intent (in case AA missed the previous one). If a bridge is
      * already active, no-op.
      */
+    /**
+     * Ensures a local AA proxy is accepting, and returns its port (0 on failure).
+     *
+     * Called from the identity probe, which the car sends immediately before the
+     * Bluetooth handshake. Starting the proxy here rather than relying on the
+     * Bluetooth auto-start path means the port we report is always real: in the
+     * 16:03 in-vehicle run the companion answered the probe while no proxy
+     * existed at all, so the car advertised 127.0.0.1:41697 and the phone
+     * connected to nothing.
+     */
+    private fun ensureProxyForWpp(): Int {
+        if (!isRunning) return 0
+        return try {
+            activeProxy?.stop()
+            val proxy = AaProxy(
+                preConnectedSocket = null,
+                listener = object : AaProxy.Listener {
+                    override fun onConnected() {
+                        CompanionLog.i(TAG, "AA connected to the WPP proxy")
+                        stateListener.onProxyConnected()
+                    }
+                    override fun onDisconnected(unexpected: Boolean) {
+                        CompanionLog.i(TAG, "WPP proxy disconnected (unexpected=$unexpected)")
+                        stateListener.onProxyDisconnected()
+                    }
+                },
+            )
+            val port = proxy.start()
+            activeProxy = proxy
+            if (port > 0) PhoneWppDiagnostics.record(PhoneWppStage.WARM_PROXY_READY)
+            CompanionLog.i(TAG, "Started proxy for WPP on localhost:$port")
+            port
+        } catch (e: Exception) {
+            CompanionLog.e(TAG, "Could not start a proxy for WPP: ${e.message}")
+            0
+        }
+    }
+
     fun preWarmAaPipeline() {
         if (!isRunning) {
             CompanionLog.w(TAG, "preWarmAaPipeline ignored — TcpAdvertiser not running")
@@ -171,22 +372,36 @@ class TcpAdvertiser(
                     listener = object : AaProxy.Listener {
                         override fun onConnected() {
                             CompanionLog.i(TAG, "AA flowing through warm proxy")
+                            bridgeRelaunchAttempts = 0
                             aaConnectWatchdog?.cancel()
                             aaConnectWatchdog = null
                             aaLaunchAttempts = 0
                             stateListener.onProxyConnected()
                         }
-                        override fun onDisconnected() {
-                            CompanionLog.i(TAG, "Warm proxy disconnected")
+                        override fun onDisconnected(unexpected: Boolean) {
+                            CompanionLog.i(TAG, "Warm proxy disconnected (unexpected=$unexpected)")
                             stateListener.onProxyDisconnected()
                             isLaunching = false
                         }
                     },
                 )
-                activeProxy = proxy
                 isLaunching = true
                 val localPort = proxy.start()
-                fireAaLaunchIntent(localPort)
+                activeProxy = proxy
+                if (localPort > 0) PhoneWppDiagnostics.record(PhoneWppStage.WARM_PROXY_READY)
+                // Do NOT tell Android Auto to connect yet.
+                //
+                // Bluetooth connecting means "a car is nearby", not "the car can
+                // talk to us". On a cold start the telematics module has not
+                // finished serving its AP, the car has not joined, and it has not
+                // dialled us. Launching AA here puts a connection into the proxy
+                // with nothing behind it: it waits 30s and dies, repeatedly.
+                //
+                // The car's arrival is the real trigger — handleCarConnection()
+                // fires the launch once a car socket exists, so AA is only ever
+                // asked to connect to a bridge that can actually complete.
+                CompanionLog.i(TAG, "Warm proxy ready on $localPort — holding AA launch " +
+                        "until the car connects")
                 // No car-socket watchdog yet — that's started by
                 // handleCarConnection when the car arrives.
             } catch (e: Exception) {
@@ -199,20 +414,22 @@ class TcpAdvertiser(
     /**
      * Run a tiny dedicated server on [IDENTITY_PORT] that answers identity
      * probes. Each connection: peer sends `OAL?\n`, we reply with
-     * `OAL!{phone_id}\t{friendly_name}\n` and close. Single-purpose — never
-     * carries AA traffic. Used by the car-side subnet sweep + last-known-IP
-     * verification when mDNS is unavailable.
+     * `OAL!{phone_id}\t{friendly_name}\twpp={port}\tbt_name={adapter_name}\n`
+     * and close. Single-purpose — never carries AA traffic. Used by the car-side
+     * subnet sweep + last-known-IP verification when mDNS is unavailable.
      */
-    private fun startIdentityServer() {
+    private fun startIdentityServer(
+        ticket: ListenerBindingTicket<Network>,
+        server: ServerSocket,
+    ) {
         scope.launch {
             try {
-                val server = ServerSocket()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress(IDENTITY_PORT))
-                identityServerSocket = server
-                CompanionLog.i(TAG, "Identity probe server listening on 0.0.0.0:$IDENTITY_PORT")
-                while (isRunning) {
+                while (isRunning && listenerGenerations.owns(ticket)) {
                     val client = server.accept()
+                    if (!listenerGenerations.owns(ticket)) {
+                        runCatching { client.close() }
+                        break
+                    }
                     val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
                     // Bound the entire probe lifecycle (including the write
                     // back) so a tarpitted peer can't pin a coroutine forever.
@@ -226,10 +443,18 @@ class TcpAdvertiser(
                     }
                 }
             } catch (e: Exception) {
-                if (isRunning) CompanionLog.w(TAG, "Identity server error: ${e.message}")
+                if (isRunning && listenerGenerations.owns(ticket)) {
+                    CompanionLog.w(TAG, "Identity server error: ${e.message}")
+                }
             }
         }
     }
+
+    private fun localBluetoothName(): String? = runCatching {
+        val manager = context.applicationContext
+            .getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+        manager?.adapter?.name?.trim()?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
 
     private fun respondIdentityProbe(socket: Socket, remoteIp: String) {
         try {
@@ -246,22 +471,79 @@ class TcpAdvertiser(
                 buf[0] == 'O'.code.toByte() && buf[1] == 'A'.code.toByte() &&
                 buf[2] == 'L'.code.toByte() && buf[3] == '?'.code.toByte() &&
                 buf[4] == '\n'.code.toByte()
+
+            // "BYE!\n" on the same port: the car is powering down. Sent while the
+            // head unit is still alive, because once the telematics AP drops there
+            // is no path left to say anything.
+            //
+            // Without it a shutdown is indistinguishable from a glitch — the TCP
+            // socket still reports connected, nothing has sent a FIN — so the
+            // proxy would pool a socket to a car that no longer exists and hand it
+            // to the next Android Auto attach.
+            val isBye = read == 5 &&
+                buf[0] == 'B'.code.toByte() && buf[1] == 'Y'.code.toByte() &&
+                buf[2] == 'E'.code.toByte() && buf[3] == '!'.code.toByte() &&
+                buf[4] == '\n'.code.toByte()
+            if (isBye) {
+                CompanionLog.i(TAG, "Car at $remoteIp is shutting down — clearing state " +
+                        "so the next ignition starts fresh")
+                activeProxy?.onCarShutdown()
+                activeCarSocket?.let { runCatching { it.close() } }
+                activeCarSocket = null
+                return
+            }
+
             if (!isProbe) {
                 CompanionLog.d(TAG, "Identity probe from $remoteIp: bad/empty request ($read bytes)")
                 return
             }
+            PhoneWppDiagnostics.record(PhoneWppStage.CAR_PROBE)
             val prefs = context.getSharedPreferences(
                 com.openautolink.companion.CompanionPrefs.NAME,
                 Context.MODE_PRIVATE,
             )
             val phoneId = com.openautolink.companion.CompanionPrefs.getOrCreatePhoneId(prefs)
             val friendlyName = com.openautolink.companion.CompanionPrefs.getFriendlyName(prefs)
-            val response = "OAL!$phoneId\t$friendlyName\n".toByteArray(Charsets.UTF_8)
+            // Append the WPP proxy port so the car can advertise 127.0.0.1:<port>
+            // to Android Auto over Bluetooth. Extra tab-separated fields are
+            // ignored by older car builds, which split on tab and read [0]/[1],
+            // so this stays backward compatible.
+            //
+            // 0 means "no proxy running yet" — the car must then fall back to its
+            // own address rather than advertising a port nothing is listening on.
+            // Only report a port that is genuinely accepting. activeProxy is kept
+            // after stop() for reuse (see cleanup), so localPort alone reports a
+            // dead socket — and the car would advertise 127.0.0.1:<dead> to
+            // Android Auto, which fails with no error on either side.
+            // The car asks for this port so it can tell Android Auto to connect to
+            // 127.0.0.1:<port>. The identity probe IS the car saying "I am about to
+            // start a session", so make sure a proxy is actually accepting rather
+            // than reporting a port and hoping.
+            //
+            // Only localPort is not enough: activeProxy is kept after stop() for
+            // reuse, so it keeps reporting a dead socket, and the phone would be
+            // sent to a closed port with no error on either side.
+            val proxy = activeProxy
+            val wppPort = when {
+                proxy?.isAccepting == true -> proxy.localPort
+                else -> ensureProxyForWpp()
+            }
+            val bluetoothName = localBluetoothName()
+            val response = CompanionIdentityPayload.encode(
+                phoneId = phoneId,
+                friendlyName = friendlyName,
+                bluetoothName = bluetoothName,
+                proxyPort = wppPort,
+            ).toByteArray(Charsets.UTF_8)
             socket.getOutputStream().apply {
                 write(response)
                 flush()
             }
-            CompanionLog.d(TAG, "Identity probe answered for $remoteIp")
+            CompanionLog.i(
+                TAG,
+                "Identity probe answered for $remoteIp phoneId=${phoneId.take(8)} " +
+                    "bluetoothName=${bluetoothName ?: "unavailable"}",
+            )
         } catch (e: Exception) {
             CompanionLog.d(TAG, "Identity probe failed for $remoteIp: ${e.message}")
         } finally {
@@ -279,26 +561,23 @@ class TcpAdvertiser(
      * car has to find this phone, used when mDNS is broken (AAOS 12/13
      * NSD often returns IPv6 link-local only).
      */
-    private fun startUdpDiscoveryServer() {
+    private fun startUdpDiscoveryServer(
+        ticket: ListenerBindingTicket<Network>,
+        socket: java.net.DatagramSocket,
+    ) {
         scope.launch {
             try {
-                val socket = java.net.DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(UDP_DISCOVERY_PORT))
-                }
-                udpDiscoverySocket = socket
-                CompanionLog.i(TAG, "UDP discovery server listening on 0.0.0.0:$UDP_DISCOVERY_PORT")
                 val recvBuf = ByteArray(64)
-                while (isRunning) {
+                while (isRunning && listenerGenerations.owns(ticket)) {
                     val packet = java.net.DatagramPacket(recvBuf, recvBuf.size)
                     try {
                         socket.receive(packet)
                     } catch (e: Exception) {
-                        if (!isRunning) break
+                        if (!isRunning || !listenerGenerations.owns(ticket)) break
                         CompanionLog.d(TAG, "UDP receive: ${e.message}")
                         continue
                     }
+                    if (!listenerGenerations.owns(ticket)) break
                     val remoteIp = packet.address?.hostAddress ?: continue
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                         .trimEnd('\n', '\r')
@@ -306,6 +585,7 @@ class TcpAdvertiser(
                         CompanionLog.d(TAG, "UDP probe from $remoteIp: bad payload '$text'")
                         continue
                     }
+                    PhoneWppDiagnostics.record(PhoneWppStage.CAR_PROBE)
                     val prefs = context.getSharedPreferences(
                         com.openautolink.companion.CompanionPrefs.NAME,
                         Context.MODE_PRIVATE,
@@ -324,13 +604,22 @@ class TcpAdvertiser(
                     }
                 }
             } catch (e: Exception) {
-                if (isRunning) CompanionLog.w(TAG, "UDP discovery server error: ${e.message}")
+                if (isRunning && listenerGenerations.owns(ticket)) {
+                    CompanionLog.w(TAG, "UDP discovery server error: ${e.message}")
+                }
             }
         }
     }
 
     private fun handleCarConnection(carSocket: Socket) {
         val proxy = activeProxy
+        // A real car socket just arrived: any pending bridge-break backoff is stale
+        // (it exists only to avoid hot-looping while the car is ABSENT) and the
+        // consecutive-break counter must reset, otherwise a burst of breaks before
+        // the car left would permanently latch the cap for this session.
+        bridgeRelaunchJob?.cancel()
+        bridgeRelaunchJob = null
+        bridgeRelaunchAttempts = 0
         // If a proxy is already listening and AA hasn't connected yet, reuse it:
         // swap in the new car socket so the next AA connection bridges to the
         // freshest car TCP session. This avoids throwing away a proxy whose port
@@ -339,12 +628,24 @@ class TcpAdvertiser(
         // point for the pre-warm path: a proxy created by preWarmAaPipeline()
         // has no car socket yet, and lands here when the car finally arrives.
         if (proxy != null && !proxy.hasActiveBridge()) {
-            CompanionLog.i(TAG, "Car connection landing on warm proxy on port ${proxy.localPort}")
+            // hasActiveBridge() is false BOTH when AA hasn't connected yet AND when a
+            // pre-warm bridge is parked waiting for exactly this socket. Distinguish
+            // them so the pre-warm race stays visible in logs.
+            val prewarmWaiting = proxy.hasPendingBridge()
+            if (prewarmWaiting) {
+                CompanionLog.i(TAG, "Car connection handed to pre-warmed AA bridge on port ${proxy.localPort}")
+            } else {
+                CompanionLog.i(TAG, "Car connection landing on warm proxy on port ${proxy.localPort}")
+            }
             activeCarSocket?.let { runCatching { it.close() } }
             activeCarSocket = carSocket
             proxy.updateCarSocket(carSocket)
-            // Re-fire the trigger in case AA missed the previous one
-            fireAaLaunchIntent(proxy.localPort)
+            // Re-fire the launch intent ONLY if AA has not already attached. Re-firing at
+            // a bridge that is mid-handshake makes gearhead obsolete its own session
+            // (SESSION_OBSOLETE_DUE_TO_NEW_CONNECTION) and starts the relaunch storm.
+            if (!prewarmWaiting) {
+                fireAaLaunchIntent(proxy.localPort)
+            }
             // Reset the watchdog with the full budget
             startAaConnectWatchdog(carSocket)
             return
@@ -372,22 +673,73 @@ class TcpAdvertiser(
                         override fun onConnected() {
                             CompanionLog.i(TAG, "AA flowing through TCP proxy")
                             // AA is alive — cancel the watchdog and reset retry counter.
+                            // Also clear the bridge-break backoff: a working bridge means
+                            // the previous breaks are history and the next unrelated break
+                            // deserves a fresh, fast first retry.
+                            bridgeRelaunchAttempts = 0
                             aaConnectWatchdog?.cancel()
                             aaConnectWatchdog = null
                             aaLaunchAttempts = 0
                             stateListener.onProxyConnected()
                         }
 
-                        override fun onDisconnected() {
-                            CompanionLog.i(TAG, "AA TCP proxy disconnected")
+                        override fun onDisconnected(unexpected: Boolean) {
+                            CompanionLog.i(TAG, "AA TCP proxy disconnected (unexpected=$unexpected)")
                             stateListener.onProxyDisconnected()
                             // Re-accept next connection
                             isLaunching = false
+                            // Root-cause recovery for the mid-drive freeze: when
+                            // gearhead drops its localhost socket mid-session the
+                            // car TCP socket is left half-open and the car sits
+                            // frozen until its ~9s ping-timeout. Proactively (a)
+                            // close the car socket so the car gets a clean reset
+                            // and its single-flight reconnect fires immediately,
+                            // and (b) re-fire the AA launch so the phone rebuilds
+                            // the bridge as soon as the car reconnects. Only on an
+                            // UNEXPECTED break (not an intentional stop / user exit
+                            // / car-driven reconnect, which manage the socket
+                            // themselves).
+                            if (unexpected && isRunning) {
+                                // A half-open socket (gearhead dropped its localhost end
+                                // mid-session, car still on the network) still reports
+                                // isConnected=true / isClosed=false, so the mid-drive
+                                // freeze recovery below still fires for that case. A car
+                                // that actually LEFT the network shows up here with
+                                // activeCarSocket already closed or null.
+                                val hadLiveCar = activeCarSocket?.let { !it.isClosed && it.isConnected } == true
+                                activeCarSocket?.let { runCatching { it.close() } }
+                                activeCarSocket = null
+                                // Only re-invite AA if the car was actually still
+                                // present. If the car has left the network (hotspot
+                                // dropped, drove out of range, ignition off) there is
+                                // nothing to bridge TO: AA reconnects to the proxy in
+                                // ~100ms, the bridge is built onto the already-dead
+                                // car socket, fails instantly with "Socket is closed",
+                                // and we relaunch again — a hot loop that burns phone
+                                // battery and spams gearhead with dead sessions.
+                                // Measured 2026-07-25 (21s hotspot-off test): 622 AA
+                                // connects / 617 "Socket is closed" from only 4 real
+                                // car sockets, peaking at 339 in a single minute.
+                                // When the car is gone we simply stop and wait — the
+                                // car re-dials on its own and handleCarConnection()
+                                // restarts the pipeline from a clean state.
+                                if (!hadLiveCar) {
+                                    CompanionLog.i(TAG,
+                                        "Unexpected bridge break — car socket already dead, " +
+                                            "NOT relaunching AA; waiting for the car to reconnect")
+                                    scheduleBridgeRelaunch(null)
+                                } else {
+                                    CompanionLog.i(TAG,
+                                        "Unexpected bridge break — resetting car socket + relaunching AA")
+                                    scheduleBridgeRelaunch(activeProxy?.localPort?.takeIf { it > 0 })
+                                }
+                            }
                         }
                     },
                 )
-                activeProxy = proxy
                 val localPort = proxy.start()
+                activeProxy = proxy
+                if (localPort > 0) PhoneWppDiagnostics.record(PhoneWppStage.WARM_PROXY_READY)
 
                 fireAaLaunchIntent(localPort)
                 startAaConnectWatchdog(carSocket)
@@ -396,6 +748,61 @@ class TcpAdvertiser(
                 isLaunching = false
                 stateListener.onProxyDisconnected()
             }
+        }
+    }
+
+    /**
+     * Debounced, capped re-invite of Android Auto after an unexpected bridge break.
+     *
+     * Replaces the previous unconditional `fireAaLaunchIntent()` call, which had no
+     * liveness check and no delay. When the car left the network mid-session, AA would
+     * reconnect to the proxy within ~100ms, bridge onto the already-closed car socket,
+     * fail with "Socket is closed", and trigger another relaunch — a hot loop measured
+     * at 622 AA connects / 617 failures from only 4 real car sockets during a 21s
+     * hotspot-off test (peak 339 in one minute).
+     *
+     * @param localPort proxy port to re-invite AA on, or null when the car is gone and
+     *   we should simply stand down and wait for it to re-dial.
+     */
+    private fun scheduleBridgeRelaunch(localPort: Int?) {
+        bridgeRelaunchJob?.cancel()
+
+        if (localPort == null) {
+            // Car is gone — stand down. handleCarConnection() restarts the pipeline
+            // cleanly when the car re-dials, so there is nothing to retry here.
+            bridgeRelaunchAttempts = 0
+            bridgeRelaunchJob = null
+            return
+        }
+
+        bridgeRelaunchAttempts++
+        if (bridgeRelaunchAttempts > MAX_BRIDGE_RELAUNCHES) {
+            CompanionLog.w(TAG,
+                "Bridge broke $MAX_BRIDGE_RELAUNCHES times in a row — standing down; " +
+                    "waiting for the car to reconnect")
+            bridgeRelaunchAttempts = 0
+            bridgeRelaunchJob = null
+            return
+        }
+
+        // Exponential backoff: 250ms, 500ms, 1s, 2s, 4s (capped).
+        val delayMs = (BRIDGE_RELAUNCH_BASE_MS shl (bridgeRelaunchAttempts - 1))
+            .coerceAtMost(BRIDGE_RELAUNCH_MAX_MS)
+
+        bridgeRelaunchJob = scope.launch {
+            delay(delayMs)
+            if (!isRunning) return@launch
+            // Re-check: the car may have re-dialled during the backoff, in which case
+            // handleCarConnection() has already rebuilt the pipeline and this stale
+            // relaunch would only cause churn.
+            if (activeCarSocket != null) {
+                CompanionLog.i(TAG, "Car reconnected during backoff — skipping stale AA relaunch")
+                bridgeRelaunchAttempts = 0
+                return@launch
+            }
+            CompanionLog.i(TAG,
+                "Re-inviting AA after bridge break (attempt $bridgeRelaunchAttempts, ${delayMs}ms backoff)")
+            fireAaLaunchIntent(localPort)
         }
     }
 
@@ -492,23 +899,26 @@ class TcpAdvertiser(
     fun stop() {
         CompanionLog.i(TAG, "Stopping TCP server")
         isRunning = false
+        carNetworkMonitor?.stop()
+        carNetworkMonitor = null
+        listenerGenerations.stop()
+        synchronized(listenerPublicationLock) {
+            closeCarFacingListeners()
+            unregisterNsd()
+        }
         aaConnectWatchdog?.cancel()
         aaConnectWatchdog = null
-        unregisterNsd()
+        bridgeRelaunchJob?.cancel()
+        bridgeRelaunchJob = null
+        bridgeRelaunchAttempts = 0
         activeProxy?.stop()
         activeProxy = null
         activeCarSocket?.let { runCatching { it.close() } }
         activeCarSocket = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        runCatching { identityServerSocket?.close() }
-        identityServerSocket = null
-        runCatching { udpDiscoverySocket?.close() }
-        udpDiscoverySocket = null
         scope.cancel()
     }
 
-    private fun registerNsd() {
+    private fun registerNsd(network: Network?) {
         try {
             nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
             val prefs = context.getSharedPreferences(
@@ -526,6 +936,9 @@ class TcpAdvertiser(
                 serviceName = uniqueServiceName
                 serviceType = NSD_SERVICE_TYPE
                 port = PORT
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    setNetwork(network)
+                }
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
                     setAttribute("phone_id", phoneId)
                     setAttribute("friendly_name", friendlyName)

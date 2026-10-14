@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 
 /**
  * OutlinedTextField wrapper that fixes the IME-vs-DataStore typing race.
@@ -41,6 +42,8 @@ import androidx.compose.ui.text.input.TextFieldValue
  * @param value          The upstream (DataStore-backed) value.
  * @param onValueChange  Called with the FILTERED string after each edit.
  * @param filter         Optional input filter (e.g. digits-only). Default: identity.
+ * @param externalValue  Explicit update replacing local edits once it matches the upstream value.
+ * @param externalValueVersion Monotonic positive version, consumed once per composition.
  */
 @Composable
 fun LocalEchoTextField(
@@ -48,20 +51,33 @@ fun LocalEchoTextField(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     filter: (String) -> String = { it },
+    externalValue: String? = null,
+    externalValueVersion: Long = 0L,
     label: @Composable (() -> Unit)? = null,
     placeholder: @Composable (() -> Unit)? = null,
     singleLine: Boolean = true,
     isError: Boolean = false,
     supportingText: @Composable (() -> Unit)? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
 ) {
     var local by remember { mutableStateOf(TextFieldValue(value)) }
     var focused by remember { mutableStateOf(false) }
+    val externalUpdateGate = remember { LocalEchoExternalUpdateGate() }
 
     // Resync from upstream ONLY while unfocused. Avoids fighting the IME.
     LaunchedEffect(value) {
         if (!focused && local.text != value) {
             local = TextFieldValue(value)
+        }
+    }
+
+    // Wait for the persisted echo before replacing even a focused draft.
+    LaunchedEffect(externalValueVersion, value, externalValue) {
+        if (externalUpdateGate.consume(value, externalValue, externalValueVersion) &&
+            externalValue != null && local.text != externalValue
+        ) {
+            local = TextFieldValue(externalValue)
         }
     }
 
@@ -85,5 +101,6 @@ fun LocalEchoTextField(
         isError = isError,
         supportingText = supportingText,
         keyboardOptions = keyboardOptions,
+        visualTransformation = visualTransformation,
     )
 }

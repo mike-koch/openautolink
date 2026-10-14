@@ -10,6 +10,8 @@
 #include "jni_session.h"
 #include "jni_transport.h"
 #include "jni_channel_handlers.h"
+#include "gal_video_policy.h"
+#include "gal_version_policy.h"
 
 #include <android/log.h>
 #include <cmath>
@@ -73,6 +75,17 @@ static std::string hexDump(const uint8_t* data, size_t len, size_t maxBytes = 51
     if (len > maxBytes) ss << " ...(" << len << " total)";
     return ss.str();
 }
+
+static std::string hexCompact(const uint8_t* data, size_t len) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result(len * 2, '0');
+    for (size_t i = 0; i < len; ++i) {
+        result[i * 2] = digits[(data[i] >> 4) & 0x0f];
+        result[i * 2 + 1] = digits[data[i] & 0x0f];
+    }
+    return result;
+}
+
 
 // Log raw bytes + unknown fields for any protobuf message
 template<typename T>
@@ -185,6 +198,7 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
         LOGW("Session already streaming, ignoring start()");
         return;
     }
+    energyModelDiagMask_ = 0;
 
     // Create global refs
     callbackRef_ = env->NewGlobalRef(callback);
@@ -197,6 +211,8 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
     cbMethods_.onVideoFrame = env->GetMethodID(cbClass, "onVideoFrame", "([BJIII)V");
     cbMethods_.onVideoCodecConfigured = env->GetMethodID(cbClass, "onVideoCodecConfigured", "(I)V");
     cbMethods_.onAudioFrame = env->GetMethodID(cbClass, "onAudioFrame", "([BIII)V");
+    cbMethods_.onAudioStart = env->GetMethodID(cbClass, "onAudioStart", "(III)V");
+    cbMethods_.onAudioStop = env->GetMethodID(cbClass, "onAudioStop", "(I)V");
     cbMethods_.onMicRequest = env->GetMethodID(cbClass, "onMicRequest", "(Z)V");
     cbMethods_.onNavigationStatus = env->GetMethodID(cbClass, "onNavigationStatus", "(I)V");
     cbMethods_.onNavigationTurn = env->GetMethodID(cbClass, "onNavigationTurn",
@@ -207,6 +223,7 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
         "(Ljava/lang/String;Ljava/lang/String;[BIILjava/lang/String;Ljava/lang/String;"
         "Ljava/lang/String;Ljava/lang/String;I"
         "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JILjava/lang/String;Ljava/lang/String;)V");
+    cbMethods_.onVehicleEnergyForecast = env->GetMethodID(cbClass, "onVehicleEnergyForecast", "(IIIIIIIIII)V");
     cbMethods_.onMediaMetadata = env->GetMethodID(cbClass, "onMediaMetadata",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)V");
     cbMethods_.onMediaPlayback = env->GetMethodID(cbClass, "onMediaPlayback", "(IJ)V");
@@ -215,6 +232,8 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
     cbMethods_.onVoiceSession = env->GetMethodID(cbClass, "onVoiceSession", "(Z)V");
     cbMethods_.onAudioFocusRequest = env->GetMethodID(cbClass, "onAudioFocusRequest", "(I)V");
     cbMethods_.onError = env->GetMethodID(cbClass, "onError", "(Ljava/lang/String;)V");
+    cbMethods_.onNativeLog = env->GetMethodID(cbClass, "onNativeLog", "(ILjava/lang/String;Ljava/lang/String;)V");
+    cbMethods_.onSensorSubscribed = env->GetMethodID(cbClass, "onSensorSubscribed", "(I)V");
     env->DeleteLocalRef(cbClass);
 
     // Read SDR config from Kotlin
@@ -246,8 +265,27 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
     sdrConfig_.hideClock = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "hideClock", "Z"));
     sdrConfig_.hideSignal = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "hideSignal", "Z"));
     sdrConfig_.hideBattery = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "hideBattery", "Z"));
+    sdrConfig_.gpsForwarding = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "gpsForwarding", "Z"));
     sdrConfig_.autoNegotiate = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "autoNegotiate", "Z"));
     sdrConfig_.videoCodec = readString("videoCodec");
+    sdrConfig_.requestedGalMajor = env->GetIntField(
+        sdrConfig, env->GetFieldID(sdrClass, "requestedGalMajor", "I"));
+    sdrConfig_.requestedGalMinor = env->GetIntField(
+        sdrConfig, env->GetFieldID(sdrClass, "requestedGalMinor", "I"));
+    sdrConfig_.mediaSetupMaxUnacked = env->GetIntField(
+        sdrConfig, env->GetFieldID(sdrClass, "mediaSetupMaxUnacked", "I"));
+    sdrConfig_.sendAudioAcks = env->GetBooleanField(
+        sdrConfig, env->GetFieldID(sdrClass, "sendAudioAcks", "Z")) != JNI_FALSE;
+    sdrConfig_.requireMinimumCompatibleResponse = env->GetBooleanField(
+        sdrConfig, env->GetFieldID(sdrClass, "requireMinimumCompatibleResponse", "Z")) != JNI_FALSE;
+    sdrConfig_.modernDisplayPolicy = env->GetBooleanField(
+        sdrConfig, env->GetFieldID(sdrClass, "modernDisplayPolicy", "Z")) != JNI_FALSE;
+    sdrConfig_.singleVideoCodecFamily = env->GetBooleanField(
+        sdrConfig, env->GetFieldID(sdrClass, "singleVideoCodecFamily", "Z")) != JNI_FALSE;
+    sdrConfig_.useActiveMediaSessionIds = env->GetBooleanField(
+        sdrConfig, env->GetFieldID(sdrClass, "useActiveMediaSessionIds", "Z")) != JNI_FALSE;
+    sdrConfig_.hevcKeyframeIntervalSeconds = env->GetIntField(
+        sdrConfig, env->GetFieldID(sdrClass, "hevcKeyframeIntervalSeconds", "I"));
     sdrConfig_.realDensity = env->GetIntField(sdrConfig, env->GetFieldID(sdrClass, "realDensity", "I"));
     sdrConfig_.safeAreaTop = env->GetIntField(sdrConfig, env->GetFieldID(sdrClass, "safeAreaTop", "I"));
     sdrConfig_.safeAreaBottom = env->GetIntField(sdrConfig, env->GetFieldID(sdrClass, "safeAreaBottom", "I"));
@@ -259,7 +297,6 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
     sdrConfig_.panelWidth = env->GetIntField(sdrConfig, env->GetFieldID(sdrClass, "panelWidth", "I"));
     sdrConfig_.panelHeight = env->GetIntField(sdrConfig, env->GetFieldID(sdrClass, "panelHeight", "I"));
     sdrConfig_.autoMargins = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "autoMargins", "Z")) != JNI_FALSE;
-    sdrConfig_.enableTelephonyAudio = env->GetBooleanField(sdrConfig, env->GetFieldID(sdrClass, "enableTelephonyAudio", "Z")) != JNI_FALSE;
 
     // Read int arrays: fuelTypes and evConnectorTypes
     auto readIntArray = [&](const char* field) -> std::vector<int> {
@@ -276,6 +313,26 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
     sdrConfig_.evConnectorTypes = readIntArray("evConnectorTypes");
 
     env->DeleteLocalRef(sdrClass);
+
+    const int requestedMajor = sdrConfig_.requestedGalMajor;
+    const int requestedMinor = sdrConfig_.requestedGalMinor;
+    requestedGalMajor_.store(requestedMajor);
+    requestedGalMinor_.store(requestedMinor);
+    const int expectedGop = expectedHevcGopFrames();
+    LOGI("GAL policy: requested=%d.%d modernDisplay=%d singleCodec=%d maxUnacked=%d "
+         "audioAcks=%d activeSessionIds=%d expectedHevcGopFrames=%d",
+         requestedMajor, requestedMinor, sdrConfig_.modernDisplayPolicy ? 1 : 0,
+         sdrConfig_.singleVideoCodecFamily ? 1 : 0, mediaSetupMaxUnacked(),
+         shouldSendAudioAcks() ? 1 : 0, sdrConfig_.useActiveMediaSessionIds ? 1 : 0,
+         expectedGop);
+    nativeDiag(1, "gal", "GAL policy: requested=" + std::to_string(requestedMajor) +
+               "." + std::to_string(requestedMinor) +
+               " modernDisplay=" + (sdrConfig_.modernDisplayPolicy ? "true" : "false") +
+               " singleCodec=" + (sdrConfig_.singleVideoCodecFamily ? "true" : "false") +
+               " maxUnacked=" + std::to_string(mediaSetupMaxUnacked()) +
+               " audioAcks=" + (shouldSendAudioAcks() ? "true" : "false") +
+               " activeSessionIds=" + (sdrConfig_.useActiveMediaSessionIds ? "true" : "false") +
+               " expectedHevcGopFrames=" + std::to_string(expectedGop));
 
     LOGI("Starting session: video=%dx%d@%dfps dpi=%d realDpi=%d pixelAspect=%d marginW=%d marginH=%d viewDistMm=%d decAddDepth=%d autoNeg=%d codec=%s targetLayoutDp=%d",
          sdrConfig_.videoWidth, sdrConfig_.videoHeight,
@@ -342,13 +399,10 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
             *strand_, messenger_);
         systemAudioChannel_ = std::make_shared<aasdk::channel::mediasink::audio::channel::SystemAudioChannel>(
             *strand_, messenger_);
-        // Opt-in: telephony audio sink lets the phone route call audio over
-        // AA instead of BT HFP. Off by default — historically caused AA to
-        // disconnect on some phones when no HFP profile was available.
-        if (sdrConfig_.enableTelephonyAudio) {
-            telephonyAudioChannel_ = std::make_shared<aasdk::channel::mediasink::audio::channel::TelephonyAudioChannel>(
-                *strand_, messenger_);
-        }
+        // NOTE: TelephonyAudioChannel intentionally not created — phone-side
+        // AA's CAR.AUDIO.AFM explicitly refuses focus events for phone calls,
+        // and the obfuscated C0000a.m5F mapper crashes on AUDIO_STREAM_TELEPHONY.
+        // See docs/aa-undocumented-features.md.
         inputChannel_ = std::make_shared<aasdk::channel::inputsource::InputSourceService>(
             *strand_, messenger_);
         sensorChannel_ = std::make_shared<aasdk::channel::sensorsource::SensorSourceService>(
@@ -371,8 +425,12 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
                 *strand_, messenger_);
         }
 
-        // 5. Initiate version exchange (request v1.7 — DHU uses 1.7, aasdk defaults to 1.6)
-        LOGI("Sending version request (v1.7)...");
+        // 5. Initiate version exchange. Legacy mode preserves 1.7; the
+        // default-off experimental toggle requests 6.0 to activate Gearhead's
+        // modern media envelopes and short HEVC keyframe policy.
+        const uint16_t requestedMajor = static_cast<uint16_t>(requestedGalMajor_.load());
+        const uint16_t requestedMinor = static_cast<uint16_t>(requestedGalMinor_.load());
+        LOGI("Sending version request (v%d.%d)...", requestedMajor, requestedMinor);
         {
             auto message = std::make_shared<aasdk::messenger::Message>(
                 aasdk::messenger::ChannelId::CONTROL,
@@ -382,11 +440,10 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
                 aasdk::messenger::MessageId(
                     aap_protobuf::service::control::message::ControlMessageType::MESSAGE_VERSION_REQUEST).getData());
             aasdk::common::Data versionBuffer(4, 0);
-            uint16_t major = 1, minor = 7;
-            versionBuffer[0] = (major >> 8) & 0xFF;
-            versionBuffer[1] = major & 0xFF;
-            versionBuffer[2] = (minor >> 8) & 0xFF;
-            versionBuffer[3] = minor & 0xFF;
+            versionBuffer[0] = (requestedMajor >> 8) & 0xFF;
+            versionBuffer[1] = requestedMajor & 0xFF;
+            versionBuffer[2] = (requestedMinor >> 8) & 0xFF;
+            versionBuffer[3] = requestedMinor & 0xFF;
             message->insertPayload(versionBuffer);
             auto promise = aasdk::channel::SendPromise::defer(*strand_);
             promise->then([]() {},
@@ -413,6 +470,83 @@ void JniSession::start(JNIEnv* env, jobject transportPipe, jobject callback, job
 }
 
 // ============================================================================
+// shutdownGracefully()
+//
+// Sends the protocol ByeBye (ShutdownRequest) before tearing down, so the phone
+// is TOLD the head unit is going away instead of discovering it when its ~9s
+// ping watchdog fires. That silent disappearance is what makes the reconnect
+// after ignition-off slow and messy on the phone side.
+//
+// Threading mirrors onByeByeRequest()/onVideoFocusRequest(): stop() joins
+// ioThread_, so it must never run on that thread. The send promise resolves on
+// the io thread, hence the detached workers below.
+// ============================================================================
+
+void JniSession::shutdownGracefully(const std::string& reason, int timeoutMs)
+{
+    // Only meaningful while a session is actually up; otherwise just tear down.
+    if (!controlChannel_ || !strand_ || !messenger_) {
+        nativeDiag(2, "session", "shutdownGracefully: no live session, plain stop reason=" + reason);
+        stopReason_ = reason;
+        stop();
+        return;
+    }
+
+    // Guard against a second caller racing in (e.g. ignition-off and user exit
+    // arriving together) and double-sending / double-stopping.
+    bool expected = false;
+    if (!byeByeSent_.compare_exchange_strong(expected, true)) {
+        nativeDiag(2, "session", "shutdownGracefully: ByeBye already in flight, ignoring " + reason);
+        return;
+    }
+
+    stopReason_ = reason;
+    nativeDiag(1, "session", "shutdownGracefully: sending ByeBye reason=" + reason +
+                             " timeout=" + std::to_string(timeoutMs) + "ms");
+
+    auto self = shared_from_this();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+
+    // Watchdog: if the phone never acknowledges (or the write stalls on a link
+    // that is already half-dead), tear down anyway. The head unit may be only
+    // seconds from losing power, so this must be bounded and must never block.
+    std::thread([self, done, timeoutMs]() {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (done->load()) return;  // promise path already handled it
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!done->exchange(true)) {
+            LOGW("ByeBye not acknowledged within %dms - stopping anyway", timeoutMs);
+            self->stop();
+        }
+    }).detach();
+
+    aap_protobuf::service::control::message::ByeByeRequest request;
+    // ByeByeReason has no VEHICLE_SHUTDOWN member (USER_SELECTION, DEVICE_SWITCH,
+    // NOT_SUPPORTED, NOT_CURRENTLY_SUPPORTED, PROBE_SUPPORTED). USER_SELECTION is
+    // the closest honest fit for "this head unit is going away deliberately" and
+    // is already handled by gearhead as a clean teardown.
+    request.set_reason(aap_protobuf::service::control::message::USER_SELECTION);
+
+    auto promise = aasdk::channel::SendPromise::defer(*strand_);
+    promise->then(
+        [self, done]() {
+            if (!done->exchange(true)) {
+                LOGI("ByeBye sent - tearing down");
+                std::thread([self] { self->stop(); }).detach();
+            }
+        },
+        [self, done](const aasdk::error::Error& e) {
+            if (!done->exchange(true)) {
+                LOGW("ByeBye send failed (%s) - tearing down anyway", e.what());
+                std::thread([self] { self->stop(); }).detach();
+            }
+        });
+    controlChannel_->sendShutdownRequest(request, std::move(promise));
+}
+
+// ============================================================================
 // stop()
 // ============================================================================
 
@@ -420,6 +554,11 @@ void JniSession::stop()
 {
     if (stopped_.exchange(true)) return;
     LOGI("Stopping session");
+    // (D) Deep-sleep black-video investigation: we tear down by closing the
+    // TCP socket WITHOUT sending a ByeBye to the phone (despite the header
+    // comment). The phone only discovers the drop as an I/O error. Log it so
+    // the diagnostic trace marks the exact teardown moment and its reason.
+    nativeDiag(2, "session", "stop() closing transport WITHOUT ByeBye reason=" + stopReason_);
     streaming_ = false;
 
     if (transport_) transport_->stop();
@@ -447,14 +586,290 @@ void JniSession::stop()
     transport_.reset();
 }
 
+void JniSession::nativeDiag(int level, const char* tag, const std::string& msg)
+{
+    if (!cbMethods_.onNativeLog || !callbackRef_) return;
+    bool attached;
+    JNIEnv* env = getEnv(attached);
+    if (env) {
+        jstring jtag = env->NewStringUTF(tag);
+        jstring jmsg = env->NewStringUTF(msg.c_str());
+        env->CallVoidMethod(callbackRef_, cbMethods_.onNativeLog,
+                            static_cast<jint>(level), jtag, jmsg);
+        env->DeleteLocalRef(jtag);
+        env->DeleteLocalRef(jmsg);
+    }
+    releaseEnv(attached);
+}
+
+void JniSession::logEnergyModelDiagOnce(
+    uint32_t outcomeBit, int level, const std::string& msg)
+{
+    // Guard failures originate on JNI callers. Reserve the bit there, but touch
+    // callbackRef_ only on IO: stop() joins IO before deleting the global ref.
+    const uint32_t previous = energyModelDiagMask_.fetch_or(
+        outcomeBit, std::memory_order_relaxed);
+    if (previous & outcomeBit) return;
+    if (!streaming_) {
+        // Before start(), the IO thread already exists but JNI refs are not yet
+        // published. Logcat only here; do not race start's callback installation.
+        LOGI("%s %s", evdiag::prefix(energyModelSampler_.token(), 0).c_str(), msg.c_str());
+        return;
+    }
+    std::weak_ptr<JniSession> weak = shared_from_this();
+    ioService_->post([weak, level, msg] {
+        const auto self = weak.lock();
+        if (!self || self->stopped_) return;
+        self->nativeDiag(level, "vem",
+            evdiag::prefix(self->energyModelSampler_.token(), 0) + " " + msg);
+    });
+}
+
+void JniSession::reportGalStartEnvelope(
+    const char* channel,
+    const aap_protobuf::service::media::shared::message::Start& indication)
+{
+    if (!sdrConfig_.modernDisplayPolicy) return;
+    const int unknownCount = indication.unknown_fields().field_count();
+    const auto bytes = indication.ByteSizeLong();
+    const int sessionType = indication.has_session_type() ? indication.session_type() : -1;
+    const size_t mediaConfigBytes = indication.has_media_config()
+        ? indication.media_config().size() : 0;
+    const std::string msg = "GAL " + std::string(channel) +
+        " Start envelope: session=" + std::to_string(indication.session_id()) +
+        " config_idx=" + std::to_string(indication.configuration_index()) +
+        " session_type=" + std::to_string(sessionType) +
+        " media_config_bytes=" + std::to_string(mediaConfigBytes) +
+        " bytes=" + std::to_string(bytes) +
+        " unknown_fields=" + std::to_string(unknownCount);
+    LOGI("%s", msg.c_str());
+    nativeDiag(1, "gal", msg);
+
+    if (indication.has_media_config()) {
+        aap_protobuf::service::media::shared::message::MediaConfig config;
+        if (config.ParseFromString(indication.media_config())) {
+            nativeDiag(1, "gal", "MediaConfig typed channel=" +
+                std::string(channel) + " summary=" +
+                config.ShortDebugString().substr(0, 300));
+        } else {
+            nativeDiag(2, "gal", "MediaConfig typed parse_failed channel=" +
+                std::string(channel) + " bytes=" +
+                std::to_string(indication.media_config().size()));
+        }
+    }
+
+    std::string raw;
+    indication.SerializeToString(&raw);
+    reportGalPayload(channel, "Start",
+        reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+}
+
+void JniSession::reportGalRawEnvelope(
+    const char* channel,
+    const char* envelope,
+    const aasdk::common::DataConstBuffer& buffer)
+{
+    reportGalPayload(channel, envelope, buffer.cdata, buffer.size);
+}
+
+void JniSession::reportMediaOptions(
+    const char* channel,
+    const aasdk::common::DataConstBuffer& buffer)
+{
+    aap_protobuf::service::media::shared::message::MediaOptions options;
+    if (options.ParseFromArray(buffer.cdata, static_cast<int>(buffer.size))) {
+        nativeDiag(1, "gal", "MediaOptions typed channel=" +
+            std::string(channel) + " summary=" +
+            options.ShortDebugString().substr(0, 300));
+    } else {
+        nativeDiag(2, "gal", "MediaOptions typed parse_failed channel=" +
+            std::string(channel) + " bytes=" + std::to_string(buffer.size));
+    }
+    reportGalRawEnvelope(channel, "MediaOptions", buffer);
+}
+
+void JniSession::reportVehicleEnergyForecast(
+    const aasdk::common::DataConstBuffer& buffer)
+{
+    aap_protobuf::service::navigationstatus::VehicleEnergyForecastMessage outer;
+    if (outer.ParseFromArray(buffer.cdata, static_cast<int>(buffer.size))) {
+        std::string summary = outer.ShortDebugString();
+        bool innerParsed = false;
+        if (outer.has_vehicle_energy_forecast()) {
+            aap_protobuf::service::navigationstatus::VehicleEnergyForecast inner;
+            innerParsed = inner.ParseFromString(outer.vehicle_energy_forecast());
+            if (innerParsed) {
+                summary = inner.ShortDebugString();
+
+                int nextDistance = -1;
+                int nextArrivalWh = -1;
+                int nextTime = -1;
+                if (inner.has_energy_at_next_stop()) {
+                    const auto& next = inner.energy_at_next_stop();
+                    nextDistance = next.has_distance_meters() ? next.distance_meters() : -1;
+                    nextArrivalWh = next.has_arrival_battery_energy_wh()
+                        ? next.arrival_battery_energy_wh() : -1;
+                    nextTime = next.has_time_to_arrival_seconds()
+                        ? next.time_to_arrival_seconds() : -1;
+                }
+
+                int emptyDistance = -1;
+                int emptyArrivalWh = -1;
+                int emptyTime = -1;
+                if (inner.has_distance_to_empty()) {
+                    const auto& empty = inner.distance_to_empty();
+                    emptyDistance = empty.has_distance_meters() ? empty.distance_meters() : -1;
+                    emptyArrivalWh = empty.has_arrival_battery_energy_wh()
+                        ? empty.arrival_battery_energy_wh() : -1;
+                    emptyTime = empty.has_time_to_arrival_seconds()
+                        ? empty.time_to_arrival_seconds() : -1;
+                }
+
+                int minimumDepartureWh = -1;
+                int maximumPowerW = -1;
+                int chargingTime = -1;
+                if (inner.has_next_charging_stop()) {
+                    const auto& charging = inner.next_charging_stop();
+                    minimumDepartureWh = charging.has_min_departure_energy_wh()
+                        ? charging.min_departure_energy_wh() : -1;
+                    maximumPowerW = charging.has_max_rated_power_watts()
+                        ? charging.max_rated_power_watts() : -1;
+                    chargingTime = charging.has_estimated_charging_time_seconds()
+                        ? charging.estimated_charging_time_seconds() : -1;
+                }
+
+                const int quality = inner.has_forecast_quality()
+                    ? static_cast<int>(inner.forecast_quality()) : 0;
+                if (cbMethods_.onVehicleEnergyForecast && callbackRef_) {
+                    bool attached;
+                    JNIEnv* env = getEnv(attached);
+                    if (env) {
+                        env->CallVoidMethod(callbackRef_, cbMethods_.onVehicleEnergyForecast,
+                            static_cast<jint>(nextDistance),
+                            static_cast<jint>(nextArrivalWh),
+                            static_cast<jint>(nextTime),
+                            static_cast<jint>(emptyDistance),
+                            static_cast<jint>(emptyArrivalWh),
+                            static_cast<jint>(emptyTime),
+                            static_cast<jint>(quality),
+                            static_cast<jint>(minimumDepartureWh),
+                            static_cast<jint>(maximumPowerW),
+                            static_cast<jint>(chargingTime));
+                    }
+                    releaseEnv(attached);
+                }
+            }
+        }
+        nativeDiag(1, "gal", "VehicleEnergyForecast typed inner_parsed=" +
+            std::string(innerParsed ? "true" : "false") + " summary=" +
+            summary.substr(0, 300));
+    } else {
+        nativeDiag(2, "gal", "VehicleEnergyForecast typed parse_failed bytes=" +
+            std::to_string(buffer.size));
+    }
+    reportGalRawEnvelope("navigation", "VehicleEnergyForecast", buffer);
+}
+
+void JniSession::reportGalPayload(
+    const char* channel,
+    const char* envelope,
+    const uint8_t* data,
+    size_t size)
+{
+    // DiagnosticLog truncates messages at 500 characters. Compact-hex chunks
+    // preserve the complete opaque payload in uploaded logs for later decoding.
+    static constexpr size_t GAL_PAYLOAD_CHUNK_BYTES = 128;
+    const uint64_t id = galEnvelopeSequence_.fetch_add(1) + 1;
+    const size_t totalChunks = std::max<size_t>(1,
+        (size + GAL_PAYLOAD_CHUNK_BYTES - 1) / GAL_PAYLOAD_CHUNK_BYTES);
+
+    for (size_t chunk = 0; chunk < totalChunks; ++chunk) {
+        const size_t offset = chunk * GAL_PAYLOAD_CHUNK_BYTES;
+        const size_t chunkBytes = offset < size
+            ? std::min(GAL_PAYLOAD_CHUNK_BYTES, size - offset) : 0;
+        const std::string hex = chunkBytes > 0
+            ? hexCompact(data + offset, chunkBytes) : std::string();
+        const std::string line = "GAL payload id=" + std::to_string(id) +
+            " envelope=" + envelope +
+            " channel=" + channel +
+            " bytes=" + std::to_string(size) +
+            " chunk=" + std::to_string(chunk + 1) +
+            " total_chunks=" + std::to_string(totalChunks) +
+            " offset=" + std::to_string(offset) +
+            " hex=" + hex;
+        if (line.size() <= 500) {
+            LOGI("%s", line.c_str());
+            nativeDiag(1, "gal", line);
+        } else {
+            nativeDiag(3, "gal", "GAL payload chunk formatting overflow id=" +
+                std::to_string(id));
+        }
+    }
+}
+
+void JniSession::notifySensorSubscribed(int sensorType)
+{
+    if (!cbMethods_.onSensorSubscribed || !callbackRef_) return;
+    bool attached;
+    JNIEnv* env = getEnv(attached);
+    if (env) {
+        env->CallVoidMethod(callbackRef_, cbMethods_.onSensorSubscribed,
+                            static_cast<jint>(sensorType));
+    }
+    releaseEnv(attached);
+}
+
 // ============================================================================
-// IControlServiceChannelEventHandler Ã¢â‚¬â€ AA handshake + session control
+// IControlServiceChannelEventHandler — AA handshake + session control
 // ============================================================================
+
+void JniSession::onVersionResponseMalformed(size_t payloadSize)
+{
+    const std::string reason = "GAL version response malformed: bytes=" +
+        std::to_string(payloadSize) + " required=6";
+    nativeDiag(3, "gal", reason);
+    triggerAbort(reason);
+}
 
 void JniSession::onVersionResponse(uint16_t majorCode, uint16_t minorCode,
                                     aap_protobuf::shared::MessageStatus status)
 {
-    LOGI("Version response: %d.%d status=%d", majorCode, minorCode, static_cast<int>(status));
+    onVersionResponse(majorCode, minorCode, status, aasdk::common::DataConstBuffer());
+}
+
+void JniSession::onVersionResponse(uint16_t majorCode, uint16_t minorCode,
+                                    aap_protobuf::shared::MessageStatus status,
+                                    const aasdk::common::DataConstBuffer& trailingBytes)
+{
+    LOGI("Version response: %d.%d status=%d trailing=%zu (requested=%d.%d)",
+         majorCode, minorCode, static_cast<int>(status), trailingBytes.size,
+         requestedGalMajor_.load(), requestedGalMinor_.load());
+    nativeDiag(1, "gal", "GAL negotiated: requested=" +
+               std::to_string(requestedGalMajor_.load()) + "." +
+               std::to_string(requestedGalMinor_.load()) + " response=" +
+               std::to_string(majorCode) + "." + std::to_string(minorCode) +
+               " status=" + std::to_string(static_cast<int>(status)) +
+               " trailing_bytes=" + std::to_string(trailingBytes.size));
+    if (trailingBytes.size > 0) {
+        reportGalPayload("control", "VersionResponseTrailing",
+            trailingBytes.cdata, trailingBytes.size);
+    }
+
+    if (!gal::versionResponseIsAccepted(
+            sdrConfig_.requireMinimumCompatibleResponse,
+            majorCode, minorCode,
+            requestedGalMajor_.load(), requestedGalMinor_.load(),
+            static_cast<int>(status),
+            static_cast<int>(aap_protobuf::shared::STATUS_SUCCESS))) {
+        const std::string reason = "GAL version negotiation rejected: requested=" +
+            std::to_string(requestedGalMajor_.load()) + "." +
+            std::to_string(requestedGalMinor_.load()) + " response=" +
+            std::to_string(majorCode) + "." + std::to_string(minorCode) +
+            " status=" + std::to_string(static_cast<int>(status));
+        nativeDiag(3, "gal", reason);
+        triggerAbort(reason);
+        return;
+    }
 
     try {
         cryptor_->doHandshake();
@@ -578,13 +993,92 @@ void JniSession::onAudioFocusRequest(
 
 void JniSession::sendUnsolicitedAudioFocusGain()
 {
-    LOGI("Sending unsolicited AUDIO_FOCUS_STATE_GAIN");
+    // GM mute synchronization is built in. A primed unmuted state suppresses
+    // the redundant initial GAIN; a primed mute sends LOSS once control is ready.
+    flushHeadUnitAudioFocusState(headUnitMuteExplicit_.load());
+}
+
+bool JniSession::setHeadUnitMuted(bool muted)
+{
+    if (stopped_ || !ioService_) {
+        nativeDiag(2, "audio", "HU mute state rejected: reason=session-retired");
+        return false;
+    }
+    headUnitMuted_.store(muted);
+    headUnitMuteExplicit_.store(true);
+    auto self = shared_from_this();
+    ioService_->post([self]() {
+        // Suppress a redundant first GAIN, but still send GAIN after a queued LOSS.
+        self->flushHeadUnitAudioFocusState(true);
+    });
+    nativeDiag(1, "audio", "HU mute state queued: muted=" +
+               std::string(muted ? "true" : "false"));
+    return true;
+}
+
+bool JniSession::primeHeadUnitMuted(bool muted)
+{
+    if (stopped_) return false;
+    headUnitMuted_.store(muted);
+    headUnitMuteExplicit_.store(true);
+    nativeDiag(1, "audio", "HU mute state primed without send: muted=" +
+               std::string(muted ? "true" : "false"));
+    return true;
+}
+
+bool JniSession::flushHeadUnitAudioFocusState(bool suppressInitialUnmuted)
+{
+    if (stopped_ || !streaming_ || !controlChannel_ || !strand_) {
+        nativeDiag(1, "audio", "HU mute state primed: muted=" +
+                   std::string(headUnitMuted_.load() ? "true" : "false"));
+        return false;
+    }
+    const bool muted = headUnitMuted_.load();
+    const int desiredMute = muted ? 1 : 0;
+    if (lastQueuedHeadUnitMute_ == desiredMute) return true;
+    if (suppressInitialUnmuted && !muted && lastQueuedHeadUnitMute_ < 0) {
+        nativeDiag(1, "audio", "AA audio focus sync outcome=suppressed: "
+                   "state=GAIN reason=built-in-initial-unmuted");
+        return true;
+    }
+    auto focus = muted
+        ? aap_protobuf::service::control::message::AUDIO_FOCUS_STATE_LOSS
+        : aap_protobuf::service::control::message::AUDIO_FOCUS_STATE_GAIN;
+    const bool queued = sendUnsolicitedAudioFocusState(static_cast<int>(focus));
+    if (queued) lastQueuedHeadUnitMute_ = desiredMute;
+    return queued;
+}
+
+bool JniSession::sendUnsolicitedAudioFocusState(int state)
+{
+    if (stopped_ || !controlChannel_ || !strand_) {
+        nativeDiag(2, "audio", "AA audio focus sync outcome=rejected: state=" +
+                   std::to_string(state) + " reason=session-not-ready");
+        return false;
+    }
+    const int desiredMute =
+        state == static_cast<int>(
+            aap_protobuf::service::control::message::AUDIO_FOCUS_STATE_LOSS) ? 1 : 0;
+    auto self = shared_from_this();
     aap_protobuf::service::control::message::AudioFocusNotification notification;
-    notification.set_focus_state(aap_protobuf::service::control::message::AUDIO_FOCUS_STATE_GAIN);
+    notification.set_focus_state(
+        static_cast<aap_protobuf::service::control::message::AudioFocusStateType>(state));
     notification.set_unsolicited(true);
     auto promise = aasdk::channel::SendPromise::defer(*strand_);
-    promise->then([]() {}, [this](const auto& e) { this->onChannelError(e); });
+    promise->then(
+        [self, state]() {
+            self->nativeDiag(1, "audio", "AA audio focus sync outcome=sent: state=" +
+                             std::to_string(state));
+        },
+        [self, state, desiredMute](const aasdk::error::Error& e) {
+            if (self->lastQueuedHeadUnitMute_ == desiredMute) {
+                self->lastQueuedHeadUnitMute_ = -1;
+            }
+            self->nativeDiag(3, "audio", "AA audio focus sync outcome=failed: state=" +
+                             std::to_string(state) + " error=" + e.what());
+        });
     controlChannel_->sendAudioFocusResponse(notification, std::move(promise));
+    return true;
 }
 
 void JniSession::onNavigationFocusRequest(
@@ -633,7 +1127,10 @@ void JniSession::onByeByeResponse(
     const aap_protobuf::service::control::message::ByeByeResponse& /*response*/)
 {
     LOGI("ByeBye response received");
-    stop();
+    // This callback runs on ioThread_. stop() joins ioThread_, so dispatch the
+    // teardown off-thread rather than self-joining and aborting with EDEADLK.
+    auto self = shared_from_this();
+    std::thread([self] { self->stop(); }).detach();
 }
 
 void JniSession::onBatteryStatusNotification(
@@ -846,7 +1343,7 @@ void JniSession::onMediaChannelSetupRequest(
 
     aap_protobuf::service::media::shared::message::Config config;
     config.set_status(aap_protobuf::service::media::shared::message::Config::STATUS_READY);
-    config.set_max_unacked(30);
+    config.set_max_unacked(mediaSetupMaxUnacked());
     if (sdrConfig_.autoNegotiate) {
         // Auto mode: accept every config we advertised.
         int n = advertisedVideoConfigCount_.load();
@@ -868,6 +1365,7 @@ void JniSession::onMediaChannelSetupRequest(
     currentVideoFocus_.store(
         aap_protobuf::service::media::video::message::VIDEO_FOCUS_PROJECTED);
     LOGI("Sending VIDEO_FOCUS_PROJECTED after setup (unsolicited)");
+    nativeDiag(1, "vfocus", "us->phone VideoFocusIndication PROJECTED unsolicited=true (post-setup)");
     aap_protobuf::service::media::video::message::VideoFocusNotification focus;
     focus.set_focus(aap_protobuf::service::media::video::message::VIDEO_FOCUS_PROJECTED);
     focus.set_unsolicited(true);
@@ -881,9 +1379,15 @@ void JniSession::onMediaChannelSetupRequest(
 void JniSession::onMediaChannelStartIndication(
     const aap_protobuf::service::media::shared::message::Start& indication)
 {
+    activeVideoSessionId_.store(indication.session_id());
     LOGI("Video stream starting: session=%d config_idx=%d",
          indication.session_id(), indication.configuration_index());
     logProtoRaw("VideoStart", indication);
+    reportGalStartEnvelope("video", indication);
+    nativeDiag(1, "video", "phone->us VideoStart session=" +
+               std::to_string(indication.session_id()) + " config_idx=" +
+               std::to_string(indication.configuration_index()) +
+               " -> replying VideoFocusIndication PROJECTED");
 
     currentVideoFocus_.store(
         aap_protobuf::service::media::video::message::VIDEO_FOCUS_PROJECTED);
@@ -900,7 +1404,9 @@ void JniSession::onMediaChannelStartIndication(
 void JniSession::onMediaChannelStopIndication(
     const aap_protobuf::service::media::shared::message::Stop& /*indication*/)
 {
+    activeVideoSessionId_.store(0);
     LOGI("Video stream stopping");
+    nativeDiag(2, "video", "phone->us VideoStop (stream stopping)");
     videoChannel_->receive(shared_from_this());
 }
 
@@ -910,7 +1416,7 @@ void JniSession::onMediaWithTimestampIndication(
 {
     // Hot path Ã¢â‚¬â€ video frame. Send ACK immediately (flow control).
     aap_protobuf::service::media::source::message::Ack ack;
-    ack.set_session_id(0);
+    ack.set_session_id(videoAckSessionId(activeVideoSessionId_.load()));
     ack.set_ack(1);
     auto promise = aasdk::channel::SendPromise::defer(*strand_);
     promise->then([]() {}, [](const auto&) {});
@@ -998,6 +1504,11 @@ void JniSession::onMediaIndication(const aasdk::common::DataConstBuffer& buffer)
     onMediaWithTimestampIndication(0, buffer);
 }
 
+void JniSession::onMediaOptions(const aasdk::common::DataConstBuffer& buffer)
+{
+    reportMediaOptions("video", buffer);
+}
+
 void JniSession::onVideoFocusRequest(
     const aap_protobuf::service::media::video::message::VideoFocusRequestNotification& request)
 {
@@ -1006,6 +1517,9 @@ void JniSession::onVideoFocusRequest(
     LOGI("Video focus request from phone: mode=%d reason=%d "
          "(focus 1=PROJECTED 2=NATIVE 3=NATIVE_TRANSIENT; "
          "reason 1=PHONE_SCREEN_OFF 2=LAUNCH_NATIVE)", mode, reason);
+    nativeDiag(2, "vfocus", "phone->us VideoFocusRequest mode=" + std::to_string(mode) +
+               " reason=" + std::to_string(reason) +
+               " (mode 1=PROJECTED 2=NATIVE 3=NATIVE_TRANSIENT; reason 1=PHONE_SCREEN_OFF 2=LAUNCH_NATIVE)");
 
     // VIDEO_FOCUS_NATIVE = user tapped "Exit" in the AA app launcher on the
     // phone (the phone never sends ByeBye for this; it just asks us to show
@@ -1044,6 +1558,8 @@ void JniSession::onVideoFocusRequest(
     // screen off) — keep projecting. Reply with our current focus state.
     int reply = currentVideoFocus_.load();
     LOGI("Replying with current focus=%d", reply);
+    nativeDiag(1, "vfocus", "us->phone VideoFocusIndication (reply) focus=" +
+               std::to_string(reply) + " unsolicited=false");
     aap_protobuf::service::media::video::message::VideoFocusNotification focus;
     focus.set_focus(
         static_cast<aap_protobuf::service::media::video::message::VideoFocusMode>(reply));
@@ -1078,12 +1594,6 @@ void JniSession::startAllHandlers()
     systemAudioHandler_ = std::make_shared<JniAudioSinkHandler>(
         *strand_, systemAudioChannel_, *this, JniAudioSinkHandler::AudioType::System);
     systemAudioHandler_->start();
-
-    if (telephonyAudioChannel_) {
-        telephonyAudioHandler_ = std::make_shared<JniAudioSinkHandler>(
-            *strand_, telephonyAudioChannel_, *this, JniAudioSinkHandler::AudioType::Telephony);
-        telephonyAudioHandler_->start();
-    }
 
     // Sensor handler
     sensorHandler_ = std::make_shared<JniSensorHandler>(*strand_, sensorChannel_, *this);
@@ -1187,11 +1697,29 @@ void JniSession::buildServiceDiscoveryResponse(
         response.set_session_configuration(session_config);
     }
 
+    // InputSourceService exposes one touchscreen coordinate space for the
+    // display. In auto mode Gearhead consistently selects the first accepted
+    // video config, so advertise that same tier for touch. Keeping the saved
+    // manual size here while auto selected 4K caused the measured 0.1.461
+    // video=3840x2160 / touch=2560x1440 mismatch.
+    int touchWidth = sdrConfig_.videoWidth;
+    int touchHeight = sdrConfig_.videoHeight;
+
     // ---- Video channel (matches bridge exactly — NO audio_type) ----
     { auto* svc = response.add_channels();
       svc->set_id(2); // VIDEO — Java uses 2 (MEDIA_SINK), works with localhost proxy
       auto* ms = svc->mutable_media_sink_service();
-      ms->set_available_type(aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP);
+      const bool useH265 = (sdrConfig_.videoCodec == "h265" ||
+                            sdrConfig_.videoCodec == "hevc");
+      const auto selectedVideoCodec = useH265
+          ? aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H265
+          : aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP;
+      const bool singleVideoCodecFamily = sdrConfig_.singleVideoCodecFamily;
+      const auto topLevelVideoCodec = gal::selectTopLevelVideoCodec(
+          singleVideoCodecFamily,
+          selectedVideoCodec,
+          aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP);
+      ms->set_available_type(topLevelVideoCodec);
       ms->set_available_while_in_call(true);
 
       using VRes = aap_protobuf::service::media::sink::message::VideoCodecResolutionType;
@@ -1268,22 +1796,12 @@ void JniSession::buildServiceDiscoveryResponse(
           }
           if (wm > 0) vc->set_width_margin(wm);
           if (hm > 0) vc->set_height_margin(hm);
-          // Mirror GM: split the margin half/half via UiConfig.margins so
-          // the phone centers its UI inside the inner rect. Without this,
-          // the phone is free to place the entire margin on one side
-          // (observed: bottom-only) which doesn't match our renderer's
-          // centred zoom-and-clip and looks "shifted".
-          if (wm > 0 || hm > 0) {
-              auto* margins = vc->mutable_ui_config()->mutable_margins();
-              if (wm > 0) {
-                  margins->set_left(wm / 2);
-                  margins->set_right((wm + 1) / 2);
-              }
-              if (hm > 0) {
-                  margins->set_top(hm / 2);
-                  margins->set_bottom((hm + 1) / 2);
-              }
-          }
+          // Mirror GM: split total margins between all four field-1 edges.
+          // When hidden UI exists, the helper emits explicit zero edges too.
+          gal::applyVideoMarginsAndHiddenUi(
+              vc, wm, hm,
+              sdrConfig_.modernDisplayPolicy,
+              sdrConfig_.hideClock, sdrConfig_.hideBattery, sdrConfig_.hideSignal);
           if (sdrConfig_.pixelAspectE4 > 0) vc->set_pixel_aspect_ratio_e4(sdrConfig_.pixelAspectE4);
           if (sdrConfig_.realDensity > 0) vc->set_real_density(sdrConfig_.realDensity);
           if (sdrConfig_.viewingDistanceMm > 0) vc->set_viewing_distance(sdrConfig_.viewingDistanceMm);
@@ -1293,29 +1811,39 @@ void JniSession::buildServiceDiscoveryResponse(
 
       auto computeDensity = [&](int tier) -> int {
           if (sdrConfig_.targetLayoutWidthDp > 0) {
-              int dpi = (kDims[tier].w * 160) / sdrConfig_.targetLayoutWidthDp;
-              return std::max(dpi, 80);
+              // Density is based on the drawable AA content width, not the
+              // outer codec frame. This keeps physical UI size stable across
+              // display modes, panel aspect ratios, margins, and whichever
+              // resolution index Gearhead selects in auto negotiation.
+              int densityWidth = kDims[tier].w;
+              int wm = 0;
+              if (sdrConfig_.autoMargins) {
+                  wm = autoMargins(kDims[tier].w, kDims[tier].h).first;
+              } else {
+                  wm = sdrConfig_.marginWidth;
+              }
+              densityWidth = std::max(1, densityWidth - wm);
+              int dpi = (densityWidth * 160) / sdrConfig_.targetLayoutWidthDp;
+              dpi = std::max(dpi, 80);
+              LOGI("Auto density: tier=%d innerW=%d targetDp=%d dpi=%d",
+                   tier, densityWidth, sdrConfig_.targetLayoutWidthDp, dpi);
+              return dpi;
           }
           return sdrConfig_.videoDpi;
       };
 
       if (sdrConfig_.autoNegotiate) {
           // Auto mode: advertise multiple resolution tiers for the user's
-          // chosen codec only. We do NOT mix H.264 + H.265 in the same SDR:
-          // the phone picks the first acceptable config, which historically
-          // meant H.265 always won and triggered the ~30-60s "green startup"
-          // from tiny seed IDRs. By advertising only one codec, the phone is
-          // forced into that family.
+          // chosen codec only. We do NOT mix codec families in one modern GAL
+          // display; Gearhead selects the first supported tier in that family.
           //
           // Codec preference (videoCodec):
-          //   "h264" (default, recommended) → safe, instant clean startup, capped at 1080p
-          //   "h265"                        → up to 4K, but tolerates green-startup window
+          //   "h264" → up to 1080p
+          //   "h265" → prefer 1440p with lower compatibility tiers (4K manual only)
           //   else → fall back to h264
           //
           // Mirrors GM's GALDisplayManager.getVideoConfigList() which only
           // ever advertises H.264 BP at [1920x1080, 1280x720, 800x480].
-          bool useH265 = (sdrConfig_.videoCodec == "h265" ||
-                          sdrConfig_.videoCodec == "hevc");
           bool portrait = (sdrConfig_.panelWidth > 0 &&
                            sdrConfig_.panelHeight > 0 &&
                            sdrConfig_.panelWidth < sdrConfig_.panelHeight);
@@ -1324,16 +1852,14 @@ void JniSession::buildServiceDiscoveryResponse(
           // needed for 1440p / 4K.
           int tiers[5];
           int tierCount;
-          auto codecType = useH265
-              ? aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H265
-              : aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP;
+
           if (useH265) {
               if (portrait) {
-                  tiers[0] = 9; tiers[1] = 8; tiers[2] = 7; tiers[3] = 6;
-                  tierCount = 4;
+                  tiers[0] = 8; tiers[1] = 7; tiers[2] = 6;
+                  tierCount = 3;
               } else {
-                  tiers[0] = 5; tiers[1] = 4; tiers[2] = 3; tiers[3] = 2; tiers[4] = 1;
-                  tierCount = 5;
+                  tiers[0] = 4; tiers[1] = 3; tiers[2] = 2; tiers[3] = 1;
+                  tierCount = 4;
               }
           } else {
               // H.264 BP: cap at 1080p. Match GM exactly for landscape.
@@ -1345,6 +1871,8 @@ void JniSession::buildServiceDiscoveryResponse(
                   tierCount = 3;
               }
           }
+          touchWidth = kDims[tiers[0]].w;
+          touchHeight = kDims[tiers[0]].h;
           LOGI("Auto SDR: codec=%s tiers=%d portrait=%d",
                useH265 ? "H.265" : "H.264 BP", tierCount, portrait ? 1 : 0);
           for (int i = 0; i < tierCount; ++i) {
@@ -1353,7 +1881,7 @@ void JniSession::buildServiceDiscoveryResponse(
               vc->set_codec_resolution(static_cast<VRes>(t));
               vc->set_frame_rate(fps);
               vc->set_density(computeDensity(t));
-              vc->set_video_codec_type(codecType);
+              vc->set_video_codec_type(selectedVideoCodec);
               applyVideoConfig(vc, t);
           }
           advertisedVideoConfigCount_.store(tierCount);
@@ -1370,14 +1898,11 @@ void JniSession::buildServiceDiscoveryResponse(
                   break;
               }
           }
-          auto codecType = (sdrConfig_.videoCodec == "h264")
-              ? aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP
-              : aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H265;
           auto* vc = ms->add_video_configs();
           vc->set_codec_resolution(static_cast<VRes>(tier));
           vc->set_frame_rate(fps);
           vc->set_density(computeDensity(tier));
-          vc->set_video_codec_type(codecType);
+          vc->set_video_codec_type(selectedVideoCodec);
           applyVideoConfig(vc, tier);
           advertisedVideoConfigCount_.store(1);
       }
@@ -1416,17 +1941,8 @@ void JniSession::buildServiceDiscoveryResponse(
       ac->set_sampling_rate(16000); ac->set_number_of_bits(16); ac->set_number_of_channels(1);
     }
 
-    // ---- Telephony audio (16kHz mono) — opt-in via enableTelephonyAudio ----
-    if (sdrConfig_.enableTelephonyAudio) {
-      auto* svc = response.add_channels();
-      svc->set_id(static_cast<int32_t>(aasdk::messenger::ChannelId::MEDIA_SINK_TELEPHONY_AUDIO));
-      auto* ms = svc->mutable_media_sink_service();
-      ms->set_available_type(aap_protobuf::service::media::shared::message::MEDIA_CODEC_AUDIO_PCM);
-      ms->set_audio_type(aap_protobuf::service::media::sink::message::AUDIO_STREAM_TELEPHONY);
-      ms->set_available_while_in_call(true);
-      auto* ac = ms->add_audio_configs();
-      ac->set_sampling_rate(16000); ac->set_number_of_bits(16); ac->set_number_of_channels(1);
-    }
+    // NOTE: MEDIA_SINK_TELEPHONY_AUDIO intentionally not advertised — it is
+    // dead infrastructure in phone-side AA. See docs/aa-undocumented-features.md.
 
     // ---- Mic input (16kHz mono) ----
     { auto* svc = response.add_channels();
@@ -1444,7 +1960,9 @@ void JniSession::buildServiceDiscoveryResponse(
       namespace ST = aap_protobuf::service::sensorsource::message;
       auto* ss = svc->mutable_sensor_source_service();
       ss->add_sensors()->set_sensor_type(ST::SENSOR_DRIVING_STATUS_DATA);
-      ss->add_sensors()->set_sensor_type(ST::SENSOR_LOCATION);
+      if (sdrConfig_.gpsForwarding) {
+          ss->add_sensors()->set_sensor_type(ST::SENSOR_LOCATION);
+      }
       ss->add_sensors()->set_sensor_type(ST::SENSOR_NIGHT_MODE);
       ss->add_sensors()->set_sensor_type(ST::SENSOR_SPEED);
       ss->add_sensors()->set_sensor_type(ST::SENSOR_GEAR);
@@ -1479,7 +1997,8 @@ void JniSession::buildServiceDiscoveryResponse(
               ss->add_supported_ev_connector_types(static_cast<FT::EvConnectorType>(ct));
           }
       }
-      LOGI("SDR sensor: %zu fuel types, %zu ev connectors",
+      LOGI("SDR sensor: location=%s, %zu fuel types, %zu ev connectors",
+           sdrConfig_.gpsForwarding ? "advertised" : "omitted",
            sdrConfig_.fuelTypes.empty() ? 1u : sdrConfig_.fuelTypes.size(),
            sdrConfig_.evConnectorTypes.empty() ? 2u : sdrConfig_.evConnectorTypes.size());
     }
@@ -1492,9 +2011,11 @@ void JniSession::buildServiceDiscoveryResponse(
           is->add_keycodes_supported(kc);
       }
       auto* ts = is->add_touchscreen();
-      ts->set_width(sdrConfig_.videoWidth);
-      ts->set_height(sdrConfig_.videoHeight);
+      ts->set_width(touchWidth);
+      ts->set_height(touchHeight);
       ts->set_type(aap_protobuf::service::inputsource::message::CAPACITIVE);
+      LOGI("Input touchscreen: %dx%d autoNeg=%d", touchWidth, touchHeight,
+           sdrConfig_.autoNegotiate ? 1 : 0);
     }
 
     // ---- Bluetooth channel ----
@@ -1643,8 +2164,15 @@ void JniSession::sendMultiTouchEvent(int action, int actionIndex,
 
 void JniSession::sendKeyEvent(int keyCode, bool isDown)
 {
-    if (!streaming_ || !inputChannel_) return;
-    ioService_->post([this, keyCode, isDown]() {
+    if (!streaming_ || !inputChannel_) {
+        nativeDiag(2, "input", "KeyEvent skipped: keycode=" + std::to_string(keyCode) +
+                   " down=" + (isDown ? "true" : "false") +
+                   " streaming=" + (streaming_ ? "true" : "false") +
+                   " inputChannel=" + (inputChannel_ ? "ready" : "null"));
+        return;
+    }
+    auto self = shared_from_this();
+    ioService_->post([self, keyCode, isDown]() {
         aap_protobuf::service::inputsource::message::InputReport report;
 
         auto now = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1658,10 +2186,71 @@ void JniSession::sendKeyEvent(int keyCode, bool isDown)
         key->set_metastate(0);
         key->set_longpress(false);
 
-        auto promise = aasdk::channel::SendPromise::defer(*strand_);
-        promise->then([]() {}, [](const auto&) {});
-        inputChannel_->sendInputReport(report, std::move(promise));
+        auto promise = aasdk::channel::SendPromise::defer(*self->strand_);
+        promise->then(
+            [self, keyCode, isDown]() {
+                self->nativeDiag(1, "input", "KeyEvent send complete: keycode=" +
+                                 std::to_string(keyCode) + " down=" +
+                                 (isDown ? "true" : "false"));
+            },
+            [self, keyCode, isDown](const aasdk::error::Error& e) {
+                self->nativeDiag(3, "input", "KeyEvent send failed: keycode=" +
+                                 std::to_string(keyCode) + " down=" +
+                                 (isDown ? "true" : "false") + " error=" + e.what());
+            });
+        self->inputChannel_->sendInputReport(report, std::move(promise));
     });
+}
+
+bool JniSession::sendKeyPress(int keyCode)
+{
+    if (!streaming_ || !inputChannel_ || stopped_) {
+        nativeDiag(2, "input", "Key press rejected: keycode=" + std::to_string(keyCode) +
+                   " streaming=" + (streaming_ ? "true" : "false") +
+                   " inputChannel=" + (inputChannel_ ? "ready" : "null") +
+                   " stopped=" + (stopped_ ? "true" : "false"));
+        return false;
+    }
+
+    auto self = shared_from_this();
+    ioService_->post([self, keyCode]() {
+        if (self->stopped_ || !self->inputChannel_ || !self->strand_) {
+            self->nativeDiag(2, "input", "Key press send rejected: keycode=" +
+                             std::to_string(keyCode) + " reason=session-not-ready");
+            return;
+        }
+        auto completed = std::make_shared<std::atomic<int>>(0);
+        auto failed = std::make_shared<std::atomic<bool>>(false);
+        for (bool down : {true, false}) {
+            aap_protobuf::service::inputsource::message::InputReport report;
+            auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            report.set_timestamp(static_cast<uint64_t>(now));
+            auto* key = report.mutable_key_event()->add_keys();
+            key->set_keycode(static_cast<uint32_t>(keyCode));
+            key->set_down(down);
+            key->set_metastate(0);
+            key->set_longpress(false);
+
+            auto promise = aasdk::channel::SendPromise::defer(*self->strand_);
+            promise->then(
+                [self, keyCode, completed, failed]() {
+                    const int edges = completed->fetch_add(1) + 1;
+                    if (edges == 2 && !failed->load()) {
+                        self->nativeDiag(1, "input", "Key press send complete: keycode=" +
+                                         std::to_string(keyCode) + " edges=2");
+                    }
+                },
+                [self, keyCode, down, failed](const aasdk::error::Error& e) {
+                    failed->store(true);
+                    self->nativeDiag(3, "input", "Key press send failed: keycode=" +
+                                     std::to_string(keyCode) + " edge=" +
+                                     (down ? "down" : "up") + " error=" + e.what());
+                });
+            self->inputChannel_->sendInputReport(report, std::move(promise));
+        }
+    });
+    return true;
 }
 
 void JniSession::sendGpsLocation(double lat, double lon, double alt,
@@ -1715,6 +2304,13 @@ void JniSession::requestKeyframe()
     if (!streaming_ || !videoChannel_) return;
     ioService_->post([this]() {
         LOGI("Requesting keyframe (VideoFocusIndication)");
+        // NOTE: there is no keyframe-request message in the AA protocol. This
+        // only re-asserts PROJECTED focus (unsolicited=false); if the phone
+        // already holds PROJECTED this is a NO-OP and will NOT force a fresh
+        // IDR. Logged so the diagnostic trace shows exactly how many of these
+        // went out during a black-video gap (they are effectively inert).
+        nativeDiag(2, "vfocus", "us->phone requestKeyframe = re-assert VideoFocusIndication(PROJECTED) "
+                   "[protocol no-op; does NOT force IDR]");
         aap_protobuf::service::media::video::message::VideoFocusNotification focus;
         focus.set_focus(aap_protobuf::service::media::video::message::VIDEO_FOCUS_PROJECTED);
         focus.set_unsolicited(false);
@@ -1813,9 +2409,15 @@ void JniSession::sendEnergyModelSensor(int batteryLevelWh, int batteryCapacityWh
     float drivingWhPerKmOverride, float auxWhPerKmOverride, float aeroCoefOverride,
     float reservePctOverride, int maxChargeWOverride, int maxDischargeWOverride)
 {
-    if (!streaming_ || !sensorChannel_) return;
-    // Guard: skip if values are invalid (matches bridge-mode logic)
-    if (batteryCapacityWh <= 0 || batteryLevelWh <= 0 || rangeM <= 0) return;
+    if (!streaming_ || !sensorChannel_) {
+        logEnergyModelDiagOnce(1u << 0, 1, "outcome=dropped reason=session-not-ready");
+        return;
+    }
+    // Guard: skip if values are invalid (matches bridge-mode logic).
+    if (batteryCapacityWh <= 0 || batteryLevelWh <= 0 || rangeM <= 0) {
+        logEnergyModelDiagOnce(1u << 1, 1, "outcome=dropped reason=invalid-energy-or-range");
+        return;
+    }
 
     ioService_->post([this, batteryLevelWh, batteryCapacityWh, rangeM, chargeRateW,
                       drivingWhPerKmOverride, auxWhPerKmOverride, aeroCoefOverride,
@@ -1841,12 +2443,10 @@ void JniSession::sendEnergyModelSensor(int batteryLevelWh, int batteryCapacityWh
         batt->set_regen_braking_capable(true);
 
         // Charge/discharge power — needed for server-side EV routing computation
-        int chargePower;
-        if (maxChargeWOverride > 0) {
-            chargePower = maxChargeWOverride;
-        } else {
-            chargePower = (chargeRateW > 0) ? chargeRateW : 150000;
-        }
+        // Instantaneous VHAL pack flow is not the vehicle's charging capability.
+        // Use a curated/profile override when available, otherwise the existing
+        // conservative generic capability.
+        int chargePower = maxChargeWOverride > 0 ? maxChargeWOverride : 150000;
         batt->set_max_charge_power_w(chargePower);
         batt->set_max_discharge_power_w(maxDischargeWOverride > 0 ? maxDischargeWOverride : 150000);
 
@@ -1856,8 +2456,11 @@ void JniSession::sendEnergyModelSensor(int batteryLevelWh, int batteryCapacityWh
                                 static_cast<float>(rangeM)) * 1000.0f;
         float whPerKm = (drivingWhPerKmOverride >= 0.0f) ? drivingWhPerKmOverride : derivedWhPerKm;
         cons->mutable_driving()->set_rate(whPerKm);
-        cons->mutable_auxiliary()->set_rate(auxWhPerKmOverride >= 0.0f ? auxWhPerKmOverride : 2.0f);
-        cons->mutable_aerodynamic()->set_rate(aeroCoefOverride >= 0.0f ? aeroCoefOverride : 0.36f);
+        // The range-derived driving rate already reflects the car's current
+        // climate/temperature/drag conditions. Do not add synthetic components
+        // on top unless the user selected an independent tuned/profile model.
+        cons->mutable_auxiliary()->set_rate(auxWhPerKmOverride >= 0.0f ? auxWhPerKmOverride : 0.0f);
+        cons->mutable_aerodynamic()->set_rate(aeroCoefOverride >= 0.0f ? aeroCoefOverride : 0.0f);
 
         // Charging prefs
         vem.mutable_charging_prefs()->set_mode(1);  // standard
@@ -1866,8 +2469,65 @@ void JniSession::sendEnergyModelSensor(int batteryLevelWh, int batteryCapacityWh
         *vemMsg = vem;
 
         auto promise = aasdk::channel::SendPromise::defer(*strand_);
-        promise->then([]() {}, [](const auto&) {});
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const auto sample = energyModelSampler_.begin(nowMs);
+        std::vector<std::string> diagnosticLines;
+        if (sample) {
+            const auto label = evdiag::prefix(energyModelSampler_.token(), sample);
+            // Read the message actually handed to aasdk, never reconstruct bytes
+            // from inputs or assert that our legacy-local names are the contract.
+            std::string serialized;
+            if (vemMsg->SerializeToString(&serialized)) {
+                diagnosticLines = evdiag::payloadLines(
+                    energyModelSampler_.token(), sample, serialized);
+            } else {
+                diagnosticLines.push_back(label + " capture=serialization_failed");
+            }
+            const auto& b = vemMsg->battery();
+            const auto& c = vemMsg->consumption();
+            diagnosticLines.push_back(label + " wire.1.3.1.current_Wh=" +
+                std::to_string(b.min_usable_capacity().watt_hours()) +
+                " wire.1.4.1.capacity_Wh=" + std::to_string(b.max_capacity().watt_hours()) +
+                " wire.1.1=" + std::to_string(b.config_id()) +
+                " wire.1.8.1=" + std::to_string(b.reserve_energy().watt_hours()));
+            diagnosticLines.push_back(label + " wire.1.9=" + std::to_string(b.max_charge_power_w()) +
+                " wire.1.10=" + std::to_string(b.max_discharge_power_w()) +
+                " wire.1.11=" + std::to_string(b.regen_braking_capable()) +
+                " wire.12.3=" + std::to_string(vemMsg->charging_prefs().mode()));
+            diagnosticLines.push_back(label + " coefficient_units=unresolved wire.2.1.1=" +
+                std::to_string(c.driving().rate()) + " wire.2.2.1=" +
+                std::to_string(c.auxiliary().rate()) + " wire.2.3.1=" +
+                std::to_string(c.aerodynamic().rate()));
+            diagnosticLines.push_back(label + " input_not_wire.range_m=" +
+                std::to_string(rangeM) + " input_not_wire.pack_flow_W=" +
+                std::to_string(chargeRateW));
+            // SendPromise::defer(strand) posts both outcomes on this session's IO
+            // thread. stop() joins it before DeleteGlobalRef. Weak ownership never
+            // looks up the global replacement session or keeps a dead one alive.
+            std::weak_ptr<JniSession> weak = shared_from_this();
+            promise->then(
+                [weak, sample, label] {
+                    const auto self = weak.lock();
+                    if (!self || self->stopped_) return;
+                    if (self->energyModelSampler_.complete(sample, true))
+                        self->nativeDiag(1, "vem", label + " outcome=sent transport-complete=true phone-accepted=unknown");
+                },
+                [weak, sample, label](const aasdk::error::Error&) {
+                    const auto self = weak.lock();
+                    if (!self || self->stopped_) return;
+                    if (self->energyModelSampler_.complete(sample, false))
+                        self->nativeDiag(2, "vem", label + " outcome=failed");
+                });
+        } else {
+            promise->then([]() {}, [](const auto&) {});
+        }
         sensorChannel_->sendSensorEventIndication(batch, std::move(promise));
+        if (sample) {
+            nativeDiag(1, "vem", evdiag::prefix(energyModelSampler_.token(), sample) +
+                " outcome=queued sent=unknown");
+            for (const auto& line : diagnosticLines) nativeDiag(1, "vem", line);
+        }
     });
 }
 
@@ -1932,6 +2592,32 @@ void JniSession::sendRpmSensor(int rpmE3)
 // ============================================================================
 // Dispatch methods Ã¢â‚¬â€ called by handler classes to fire JNI callbacks
 // ============================================================================
+
+void JniSession::dispatchAudioStart(int purpose, int sampleRate, int channels)
+{
+    if (!cbMethods_.onAudioStart || !callbackRef_) return;
+    bool attached;
+    JNIEnv* env = getEnv(attached);
+    if (env) {
+        env->CallVoidMethod(callbackRef_, cbMethods_.onAudioStart,
+                            static_cast<jint>(purpose),
+                            static_cast<jint>(sampleRate),
+                            static_cast<jint>(channels));
+    }
+    releaseEnv(attached);
+}
+
+void JniSession::dispatchAudioStop(int purpose)
+{
+    if (!cbMethods_.onAudioStop || !callbackRef_) return;
+    bool attached;
+    JNIEnv* env = getEnv(attached);
+    if (env) {
+        env->CallVoidMethod(callbackRef_, cbMethods_.onAudioStop,
+                            static_cast<jint>(purpose));
+    }
+    releaseEnv(attached);
+}
 
 void JniSession::dispatchAudioFrame(const uint8_t* data, size_t size,
                                      int purpose, int sampleRate, int channels)

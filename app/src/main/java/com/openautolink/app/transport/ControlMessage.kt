@@ -1,5 +1,19 @@
 ﻿package com.openautolink.app.transport
 
+/** VHAL sample time is nanoseconds since boot, NOT Unix/epoch time. */
+data class VehiclePropertyObservation(
+    val timestampElapsedNanos: Long?,
+    val receivedElapsedMs: Long,
+    val status: Int?,
+    val source: String = "vhal",
+    val registrationGeneration: Long? = null,
+    val propertyId: Int? = null,
+    val subscriptionActive: Boolean = false,
+    val sequence: Long = 0,
+    /** Discovered CarPropertyConfig mode (STATIC=0, ONCHANGE=1, CONTINUOUS=2), never requested rate. */
+    val changeMode: Int? = null,
+)
+
 /**
  * Control messages exchanged between session components.
  * Used for inter-island communication within the app.
@@ -165,7 +179,18 @@ sealed class ControlMessage {
         val satInView: Int? = null,
         val satellites: List<SatelliteInfo>? = null,
         // RPM
-        val rpmE3: Int? = null
+        val rpmE3: Int? = null,
+        // Round-6 — extra VHAL reads (CAR_MILEAGE, CAR_TIRES, CAR_DYNAMICS_STATE)
+        val tirePressuresKpa: List<Float>? = null,
+        val absActive: Boolean? = null,
+        val tractionControlActive: Boolean? = null,
+        // From com.gm.vehicleinfo.HistoryProvider (Finding F.2) — latest sample.
+        // Null when provider returns nothing (patch / SecurityException / empty).
+        val evMotorPowerW: Float? = null,
+        val evMotorTorqueNm: Float? = null,
+        // Local diagnostics only; never changes value acceptance or the AA wire protocol.
+        val evObservationMetadata: Map<String, VehiclePropertyObservation> = emptyMap(),
+        val vhalRegistrationGeneration: Long? = null,
     ) : ControlMessage()
 
     data class SatelliteInfo(

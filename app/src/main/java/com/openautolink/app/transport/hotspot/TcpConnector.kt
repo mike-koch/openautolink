@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import com.openautolink.app.diagnostics.OalLog
+import com.openautolink.app.transport.WppInterfacePolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,7 +44,25 @@ class TcpConnector(
         const val NSD_SERVICE_TYPE = "_openautolink._tcp"
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val RETRY_DELAY_MS = 3000L
+
+        /**
+         * Gateway dials before concluding it is a router, not a phone hotspot.
+         *
+         * Ten at a 3s cadence is ~30s — long enough for a hotspot still coming
+         * up, short enough not to spend 12 minutes dialling a home router, which
+         * is what happened when the head unit sat on home WiFi in the driveway.
+         */
+        private const val MAX_GATEWAY_ATTEMPTS = 10
     }
+
+    /**
+     * Consecutive failed gateway dials. Reset whenever the network changes or a
+     * dial succeeds, so moving onto a real phone hotspot re-enables the path.
+     */
+    private var gatewayFailures = 0
+
+    /** When set, bind outbound sockets to this selected local IPv4. */
+    var sourceIpv4: String? = null
 
     /** When set, connects only to this IP (skips mDNS and gateway discovery). */
     var manualIp: String? = null
@@ -55,6 +74,15 @@ class TcpConnector(
     @Volatile
     private var isRunning = false
 
+    /**
+     * True while a dial attempt is in flight or connected.
+     *
+     * Exposed so a caller can tell a live connector from a spent one: treating
+     * "a connector object exists" as "busy" made a dead connector permanent and
+     * blocked every reconnect attempt.
+     */
+    val isActive: Boolean get() = isRunning
+
     @Volatile
     private var nsdFoundHost: String? = null
 
@@ -64,6 +92,10 @@ class TcpConnector(
     fun start() {
         if (isRunning) return
         isRunning = true
+        // Fresh budget per start: start() follows a network or transport change,
+        // which is exactly when a gateway that never answered might now be a
+        // phone hotspot that does.
+        gatewayFailures = 0
         OalLog.i(TAG, "Starting TCP connector (port $COMPANION_PORT)")
 
         // Manual IP may be either "host" or "host:port". If a port is given it
@@ -83,18 +115,32 @@ class TcpConnector(
                 manualHost = raw
                 manualPort = COMPANION_PORT
             }
-            OalLog.i(TAG, "Manual IP mode: $manualHost:$manualPort")
         } else {
             manualHost = null
             manualPort = COMPANION_PORT
             startNsdDiscovery()
         }
 
+        // Guard (issue #48): a manual host that is an IPv6 literal is unusable on
+        // OAL's IPv4-only local link. If one is somehow handed in, do NOT pin the
+        // direct-dial branch to it (which would skip the gateway/mDNS fallback and
+        // retry a dead address forever). Drop to discovery instead so the IPv4
+        // path can recover.
+        val effectiveManualHost: String? =
+            if (manualHost != null && com.openautolink.app.transport.HostUsability.isUnusable(manualHost)) {
+                OalLog.w(TAG, "Manual host $manualHost is IPv6/unusable — ignoring, falling back to discovery")
+                if (discoveryListener == null) startNsdDiscovery()
+                null
+            } else {
+                if (manualHost != null) OalLog.i(TAG, "Manual IP mode: $manualHost:$manualPort")
+                manualHost
+            }
+
         connectJob = scope.launch(Dispatchers.IO) {
             while (isActive && isRunning) {
                 // Manual IP — skip all discovery, connect directly
-                if (manualHost != null) {
-                    if (tryConnect(manualHost, manualPort, "manual")) return@launch
+                if (effectiveManualHost != null) {
+                    if (tryConnect(effectiveManualHost, manualPort, "manual")) return@launch
                     onConnectFailure?.invoke()
                     delay(RETRY_DELAY_MS)
                     continue
@@ -108,12 +154,30 @@ class TcpConnector(
                     if (tryConnect(nsdHost, nsdFoundPort, "mDNS")) return@launch
                 }
 
-                // Fall back to gateway IP (works on phone hotspot)
+                // Fall back to the gateway, which IS the phone when the head unit
+                // is on a phone hotspot. On any other network it is a router that
+                // will never answer, so stop after a bounded number of tries
+                // rather than dialling it forever.
+                //
+                // Measured: 240 attempts at 192.168.0.1 over 12 minutes while the
+                // head unit sat on home WiFi in the driveway. Each one is a
+                // pointless connect with a real timeout, and it buries anything
+                // useful in the log.
                 val gatewayIp = getGatewayIp()
-                if (gatewayIp != null) {
+                if (gatewayIp != null && gatewayFailures < MAX_GATEWAY_ATTEMPTS) {
                     anyTried = true
-                    if (tryConnect(gatewayIp, COMPANION_PORT, "gateway")) return@launch
-                } else {
+                    if (tryConnect(gatewayIp, COMPANION_PORT, "gateway")) {
+                        gatewayFailures = 0
+                        return@launch
+                    }
+                    gatewayFailures++
+                    if (gatewayFailures == MAX_GATEWAY_ATTEMPTS) {
+                        OalLog.i(TAG, "Gateway $gatewayIp has not answered on " +
+                                "$COMPANION_PORT after $gatewayFailures tries — it is " +
+                                "probably a router, not a phone hotspot. Relying on " +
+                                "mDNS and discovery instead.")
+                    }
+                } else if (gatewayIp == null) {
                     OalLog.d(TAG, "No WiFi gateway — waiting for mDNS or network...")
                 }
 
@@ -124,10 +188,37 @@ class TcpConnector(
     }
 
     private fun tryConnect(host: String, port: Int, source: String): Boolean {
+        // Issue #48: never attempt an IPv6 literal — the companion serves IPv4
+        // only on the local link, and on a hotspot a global IPv6 (2607:…) isn't
+        // bridged. Reject here so every caller (manual / mDNS / gateway) is
+        // covered by one guard and we move on to the next IPv4 candidate.
+        if (com.openautolink.app.transport.HostUsability.isUnusable(host)) {
+            OalLog.d(TAG, "Skipping unusable (IPv6) host from $source: $host")
+            return false
+        }
+        val sourceIpv4 = sourceIpv4
+        if (sourceIpv4 != null &&
+            !WppInterfacePolicy.isPeerOnSelectedSubnet(sourceIpv4, host)
+        ) {
+            OalLog.i(TAG, "Skipping $host from $source — outside selected WPP source subnet $sourceIpv4")
+            return false
+        }
         OalLog.i(TAG, "Connecting to $host:$port ($source)")
         return try {
             val socket = Socket()
+            if (sourceIpv4 != null) {
+                socket.bind(InetSocketAddress(sourceIpv4, 0))
+                OalLog.i(TAG, "Binding TCP connector to selected WPP source $sourceIpv4")
+            }
             socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            // Socket.connect() is blocking and is not cancelled with connectJob.
+            // A different Bluetooth phone can replace this connector while the
+            // old dial is still inside connect(); never publish that late socket.
+            if (!isRunning) {
+                OalLog.i(TAG, "Connector stopped while dialling $host — closing late socket")
+                runCatching { socket.close() }
+                return false
+            }
             socket.tcpNoDelay = true
             // Detect dead phone within ~10s (kernel sends keepalive after idle, then
             // 3 probes 2s apart). Critical for sleep/wake and ungraceful disconnects.
@@ -139,7 +230,18 @@ class TcpConnector(
             } catch (e: Exception) {
                 OalLog.d(TAG, "TCP keepalive tuning unavailable: ${e.message}")
             }
-            OalLog.i(TAG, "Connected to companion at $host:$port ($source)")
+            if (sourceIpv4 != null) {
+                OalLog.i(TAG, "Connected to companion at $host:$port from $sourceIpv4 ($source)")
+            } else {
+                OalLog.i(TAG, "Connected to companion at $host:$port ($source)")
+            }
+            // A successful dial is the strongest evidence of where the companion
+            // is — better than any cache or scan. Publish it so the Bluetooth
+            // handshake does not go looking for an address we are already
+            // connected to. Observed: the resolver scanned blind and reported
+            // "no companion" 0.85s after this exact connection succeeded.
+            com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                .lastKnownPhoneIp = host
             isRunning = false
             stopNsdDiscovery()
             onSocketReady(socket)

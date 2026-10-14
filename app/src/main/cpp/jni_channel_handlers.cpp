@@ -129,7 +129,6 @@ int JniAudioSinkHandler::purposeFromType() const
         case AudioType::Media:    return 0;
         case AudioType::Guidance: return 1;
         case AudioType::System:   return 2;
-        case AudioType::Telephony: return 4;
     }
     return 0;
 }
@@ -154,7 +153,7 @@ void JniAudioSinkHandler::onMediaChannelSetupRequest(
     logProtoRaw("AudioSetup", request);
     aap_protobuf::service::media::shared::message::Config config;
     config.set_status(aap_protobuf::service::media::shared::message::Config::STATUS_READY);
-    config.set_max_unacked(30);
+    config.set_max_unacked(session_.mediaSetupMaxUnacked());
     config.add_configuration_indices(0);
     auto promise = aasdk::channel::SendPromise::defer(strand_);
     promise->then([]() {}, [this](const auto& e) { this->onChannelError(e); });
@@ -168,17 +167,26 @@ void JniAudioSinkHandler::onMediaChannelSetupRequest(
 void JniAudioSinkHandler::onMediaChannelStartIndication(
     const aap_protobuf::service::media::shared::message::Start& indication)
 {
+    activeSessionId_.store(indication.session_id());
     LOGI("Audio start (type=%d) session=%d config_idx=%d", static_cast<int>(type_),
          indication.session_id(), indication.configuration_index());
     logProtoRaw("AudioStart", indication);
+    char channelName[32];
+    snprintf(channelName, sizeof(channelName), "audio[%d]", static_cast<int>(type_));
+    session_.reportGalStartEnvelope(channelName, indication);
+    const int sampleRate = (type_ == AudioType::Media) ? 48000 : 16000;
+    const int channels = (type_ == AudioType::Media) ? 2 : 1;
+    session_.dispatchAudioStart(purposeFromType(), sampleRate, channels);
     channel_->receive(shared_from_this());
 }
 
 void JniAudioSinkHandler::onMediaChannelStopIndication(
     const aap_protobuf::service::media::shared::message::Stop& indication)
 {
+    activeSessionId_.store(0);
     LOGI("Audio stop (type=%d)", static_cast<int>(type_));
     logProtoRaw("AudioStop", indication);
+    session_.dispatchAudioStop(purposeFromType());
     channel_->receive(shared_from_this());
 }
 
@@ -186,13 +194,17 @@ void JniAudioSinkHandler::onMediaWithTimestampIndication(
     aasdk::messenger::Timestamp::ValueType /*timestamp*/,
     const aasdk::common::DataConstBuffer& buffer)
 {
-    // ACK immediately for flow control
-    aap_protobuf::service::media::source::message::Ack ack;
-    ack.set_session_id(0);
-    ack.set_ack(1);
-    auto promise = aasdk::channel::SendPromise::defer(strand_);
-    promise->then([]() {}, [](const auto&) {});
-    channel_->sendMediaAckIndication(ack, std::move(promise));
+    // GAL 5+/6 audio is ackless. Legacy mode keeps its historical per-frame
+    // ACK behavior, including session_id=0, so disabling the toggle is a true
+    // compatibility fallback.
+    if (session_.shouldSendAudioAcks()) {
+        aap_protobuf::service::media::source::message::Ack ack;
+        ack.set_session_id(session_.audioAckSessionId(activeSessionId_.load()));
+        ack.set_ack(1);
+        auto promise = aasdk::channel::SendPromise::defer(strand_);
+        promise->then([]() {}, [](const auto&) {});
+        channel_->sendMediaAckIndication(ack, std::move(promise));
+    }
 
     // Dispatch to Kotlin via JniSession
     int purpose = purposeFromType();
@@ -206,6 +218,13 @@ void JniAudioSinkHandler::onMediaWithTimestampIndication(
 void JniAudioSinkHandler::onMediaIndication(const aasdk::common::DataConstBuffer& buffer)
 {
     onMediaWithTimestampIndication(0, buffer);
+}
+
+void JniAudioSinkHandler::onMediaOptions(const aasdk::common::DataConstBuffer& buffer)
+{
+    char channelName[32];
+    snprintf(channelName, sizeof(channelName), "audio[%d]", static_cast<int>(type_));
+    session_.reportMediaOptions(channelName, buffer);
 }
 
 void JniAudioSinkHandler::onChannelError(const aasdk::error::Error& e)
@@ -257,6 +276,13 @@ void JniSensorHandler::onSensorStartRequest(
     auto promise = aasdk::channel::SendPromise::defer(strand_);
     promise->then([]() {}, [this](const auto& e) { this->onChannelError(e); });
     channel_->sendSensorStartResponse(response, std::move(promise));
+
+    // Push current vehicle state for this sensor immediately. Gearhead defaults
+    // its driving-status restriction to FULLY_RESTRICTED(31) and only leaves
+    // that state once a real sample arrives (teardown: p000/rqd.java f65655d).
+    // A parked car generates no VHAL change events, so without this the phone
+    // stays restricted for the whole session — no Maps keyboard. Issue #61.
+    session_.notifySensorSubscribed(static_cast<int>(request.type()));
 
     channel_->receive(shared_from_this());
 }
@@ -627,8 +653,8 @@ void JniNavStatusHandler::onNavigationState(
         }
     }
 
-    // Distance/ETA come from onCurrentPosition (separate message) not NavigationState,
-    // so pass zeroes — the merge logic in Kotlin will keep previous values
+    // Distance/ETA come from onCurrentPosition (separate message). Negative sentinels
+    // distinguish absent fields from an explicit numeric observation.
     LOGI("Nav state: maneuver=%s road=%s cue=%s lanes=%s dest=%s",
          maneuver.c_str(), road.c_str(), cue.c_str(),
          lanes.empty() ? "(none)" : lanes.c_str(),
@@ -636,9 +662,9 @@ void JniNavStatusHandler::onNavigationState(
 
     session_.dispatchNavFullState(
         maneuver, road, nullptr, 0,
-        0, 0, "", "",
+        -1, -1, "", "",
         lanes, cue, roundaboutExitNumber,
-        "", destination, "", 0, 0, "", "");
+        "", destination, "", -1, -1, "", "");
 
     channel_->receive(shared_from_this());
 }
@@ -717,14 +743,14 @@ void JniNavStatusHandler::onCurrentPosition(
     }
     // === END INVESTIGATION ===
 
-    int distanceMeters = 0;
-    int etaSeconds = 0;
+    int distanceMeters = -1;
+    int etaSeconds = -1;
     std::string displayDistance;
     std::string displayUnit;
     std::string currentRoad;
     std::string etaFormatted;
-    long long timeToArrivalSeconds = 0;
-    int destDistanceMeters = 0;
+    long long timeToArrivalSeconds = -1;
+    int destDistanceMeters = -1;
     std::string destDistDisplay;
     std::string destDistUnit;
 
@@ -771,6 +797,12 @@ void JniNavStatusHandler::onCurrentPosition(
         destDistanceMeters, destDistDisplay, destDistUnit);
 
     channel_->receive(shared_from_this());
+}
+
+void JniNavStatusHandler::onVehicleEnergyForecast(
+    const aasdk::common::DataConstBuffer& buffer)
+{
+    session_.reportVehicleEnergyForecast(buffer);
 }
 
 void JniNavStatusHandler::onChannelError(const aasdk::error::Error& e)

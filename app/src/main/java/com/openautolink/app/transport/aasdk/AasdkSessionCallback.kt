@@ -28,7 +28,7 @@ interface AasdkSessionCallback {
 
     /**
      * Phone negotiated a video codec during channel setup.
-     * @param codecType aasdk MediaCodecType: 3=H.264, 5=H.264_BP, 7=H.265
+     * @param codecType aasdk MediaCodecType: 3=H.264, 5=VP9, 7=H.265
      */
     fun onVideoCodecConfigured(codecType: Int)
 
@@ -40,6 +40,12 @@ interface AasdkSessionCallback {
      * @param channels Number of audio channels
      */
     fun onAudioFrame(data: ByteArray, purpose: Int, sampleRate: Int, channels: Int)
+
+    /** Phone activated an audio sink purpose. */
+    fun onAudioStart(purpose: Int, sampleRate: Int, channels: Int)
+
+    /** Phone stopped an audio sink purpose; queued playback must be flushed. */
+    fun onAudioStop(purpose: Int)
 
     /**
      * Phone requests mic open/close.
@@ -72,6 +78,20 @@ interface AasdkSessionCallback {
         currentRoad: String?, destination: String?, etaFormatted: String?,
         timeToArrivalSeconds: Long, destDistanceMeters: Int,
         destDistDisplay: String?, destDistUnit: String?
+    )
+
+    /** Google Maps route-energy result returned on navigation message 0x8008 (GAL 5.1+). */
+    fun onVehicleEnergyForecast(
+        nextStopDistanceMeters: Int,
+        nextStopArrivalEnergyWh: Int,
+        nextStopTimeSeconds: Int,
+        distanceToEmptyMeters: Int,
+        distanceToEmptyEnergyWh: Int,
+        distanceToEmptyTimeSeconds: Int,
+        forecastQuality: Int,
+        minimumDepartureEnergyWh: Int,
+        maximumRatedPowerWatts: Int,
+        estimatedChargingTimeSeconds: Int,
     )
 
     /** Media metadata update (track info). */
@@ -109,4 +129,28 @@ interface AasdkSessionCallback {
 
     /** Error from the native session. */
     fun onError(message: String)
+
+    /**
+     * Diagnostic log line emitted by the native session, routed into the
+     * triaged DiagnosticLog (uploaded via the maintainer log-upload feature).
+     * @param level 0=debug 1=info 2=warn 3=error
+     * @param tag DiagnosticLog tag (e.g. "vfocus", "video", "session")
+     * @param message the log message
+     */
+    fun onNativeLog(level: Int, tag: String, message: String)
+
+    /**
+     * The phone subscribed to a sensor type (SensorStartRequest). The current
+     * value for that sensor must be pushed immediately.
+     *
+     * Gearhead defaults its driving-status restriction to FULLY_RESTRICTED(31)
+     * and only leaves that state once a real SENSOR_DRIVING_STATUS_DATA sample
+     * arrives — a missing sample is treated as "restricted", not "unknown". A
+     * parked car produces no VHAL change events, so a purely change-driven
+     * sensor pipeline never answers and the phone blocks keyboard/voice input
+     * for the whole session. See issue #61.
+     *
+     * @param sensorType aasdk SensorType ordinal (13 = DRIVING_STATUS)
+     */
+    fun onSensorSubscribed(sensorType: Int)
 }

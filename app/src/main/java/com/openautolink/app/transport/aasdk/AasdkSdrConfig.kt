@@ -62,11 +62,17 @@ class AasdkSdrConfig(
     /** Hide battery indicator in AA status bar. */
     @JvmField val hideBattery: Boolean = false,
 
+    /** Advertise and send the head unit's location to Android Auto. */
+    @JvmField val gpsForwarding: Boolean = true,
+
     /** Auto-negotiate video: true = send all resolutions/codecs, false = send only the configured one. */
     @JvmField val autoNegotiate: Boolean = true,
 
     /** Video codec preference for manual mode: "h264" or "h265". */
     @JvmField val videoCodec: String = "h265",
+
+    /** Raw GAL/PDK version requested from the phone. */
+    @JvmField val galVersion: String = "6.0",
 
     /** Physical pixel density of the AAOS display (from DisplayMetrics.densityDpi). */
     @JvmField val realDensity: Int = 0,
@@ -118,12 +124,17 @@ class AasdkSdrConfig(
      */
     @JvmField val panelWidth: Int = 0,
     @JvmField val panelHeight: Int = 0,
+) {
+    private val galPolicy = GalProtocolPolicy.forVersion(galVersion)
 
-    /**
-     * When true, advertise the AA telephony audio sink so the phone streams
-     * in-call audio (and pulls mic input) over AA instead of relying on
-     * Bluetooth HFP. Lets users keep BT Call audio disabled on the phone
-     * but still hear calls through the car speakers.
-     */
-    @JvmField val enableTelephonyAudio: Boolean = false,
-)
+    /** Materialized policy fields consumed directly by JNI; do not re-derive natively. */
+    @JvmField val requestedGalMajor: Int = galPolicy.requestedVersion.major
+    @JvmField val requestedGalMinor: Int = galPolicy.requestedVersion.minor
+    @JvmField val mediaSetupMaxUnacked: Int = galPolicy.maxUnacked
+    @JvmField val sendAudioAcks: Boolean = galPolicy.sendAudioAcks
+    @JvmField val requireMinimumCompatibleResponse: Boolean = galPolicy.requireMinimumCompatibleResponse
+    @JvmField val modernDisplayPolicy: Boolean = galPolicy.modernDisplayPolicy
+    @JvmField val singleVideoCodecFamily: Boolean = galPolicy.singleVideoCodecFamily
+    @JvmField val useActiveMediaSessionIds: Boolean = galPolicy.useActiveMediaSessionIds
+    @JvmField val hevcKeyframeIntervalSeconds: Int = galPolicy.hevcKeyframeIntervalSeconds
+}

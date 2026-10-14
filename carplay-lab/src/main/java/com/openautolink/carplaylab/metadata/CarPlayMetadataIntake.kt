@@ -1,0 +1,199 @@
+package com.openautolink.carplaylab.metadata
+
+import com.shilapi.xcertplay.iap2.body.Iap2BodyReader
+import com.shilapi.xcertplay.iap2.wire.Iap2Frame
+
+/** Sourced subset; null means not reported, never inferred from video/audio or app identity. */
+data class CarPlayMediaMetadata(val title: String? = null, val artist: String? = null, val album: String? = null, val durationMillis: Long? = null, val elapsedMillis: Long? = null, val playing: Boolean? = null, val artworkTransferId: Int? = null, val playbackStatus: Int? = null)
+
+/** Raw accessory-navigation vocabulary, not Android Auto enums. Geometry keeps signed degrees. */
+data class CarPlayNavigationMetadata(val maneuverType: Int, val drivingSide: Int?, val distanceMeters: Int?, val road: String?, val remainingSeconds: Long?, val remainingMeters: Int?, val junctionType: Int? = null, val junctionExitAngleDegrees: Int? = null, val junctionAnglesDegrees: List<Int>? = null)
+/** Route identity is independent of whether the selected instruction has arrived. */
+data class CarPlayRouteMetadata(val epoch: Long, val instruction: CarPlayNavigationMetadata?)
+
+class CarPlayMetadataIntake(private val elapsedMs: () -> Long) {
+    private var routeEpoch = 0L
+    val routeMetadata: CarPlayRouteMetadata? @Synchronized get() =
+        if (route) CarPlayRouteMetadata(routeEpoch, navigation) else null
+    /** Numeric finite receipts only; callback failure cannot change parsing/publication. */
+    var onDiagnostic: (String) -> Unit = {}
+    private var parsedRoutes = 0L
+    private var failedRoutes = 0L
+    private var parsedManeuvers = 0L
+    private var failedManeuvers = 0L
+    private var lastReceiptMs: Long? = null
+    private fun observe(kind: String, result: String, before: CarPlayNavigationMetadata?,
+        state: String = "unknown", current: String = "absent", reason: String = "none") {
+        val transition = when {
+            before == null && navigation != null -> "start"
+            before != null && navigation == null -> "clear"
+            before != navigation -> "change"
+            else -> "none"
+        }
+        val now = elapsedMs()
+        val parsed = if (kind == "maneuver") parsedManeuvers else parsedRoutes
+        val failed = if (kind == "maneuver") failedManeuvers else failedRoutes
+        val firstResult = if (result == "parsed") parsed == 1L else failed == 1L
+        if (transition == "none" && !firstResult && lastReceiptMs?.let { now - it < 5000 } == true) return
+        lastReceiptMs = now
+        runCatching { onDiagnostic("carplay-nav kind=$kind parsed=$parsed failed=$failed result=$result " +
+            "state=$state current=$current cached=${index != null && maneuvers.containsKey(index)} " +
+            "publishable=${navigation != null} transition=$transition reason=$reason") }
+    }
+    private var cover: ByteArray? = null
+    val artwork: ByteArray? @Synchronized get() = cover?.copyOf()
+    @Synchronized fun offerArtwork(id: Int, bytes: ByteArray) {
+        if (!authenticated || retired || id !in 0..255 || media?.artworkTransferId != id) return
+        cover = bytes.takeIf { it.isNotEmpty() && it.size <= 2 * 1024 * 1024 }?.copyOf()
+    }
+    private data class Maneuver(val type: Int, val side: Int?, val road: String?, val junction: Int?, val exitAngle: Int?, val angles: List<Int>?)
+    private val maneuvers = LinkedHashMap<Int, Maneuver>()
+    private var route = false
+    private var index: Int? = null
+    private var distance: Int? = null
+    private var road: String? = null
+    private var seconds: Long? = null
+    private var meters: Int? = null
+    private var lastRoute: Long? = null
+    private var instructionExpired = false
+    var navigation: CarPlayNavigationMetadata? = null
+        private set
+    private companion object {
+        const val INSTRUCTION_STALE_MS = 30_000L
+        // Local finite ownership grace, not an Apple protocol timeout.
+        const val ROUTE_EXPIRES_MS = 120_000L
+    }
+    @Synchronized fun tick() {
+        val age = lastRoute?.let { elapsedMs() - it } ?: return
+        val before = navigation
+        if (retired || age >= ROUTE_EXPIRES_MS) {
+            clearRoute()
+            observe("lifecycle", "cleared", before, reason = if (retired) "revoke" else "expired")
+        } else if (age >= INSTRUCTION_STALE_MS && !instructionExpired) {
+            // Keep the source epoch, but discard the stale instruction and its estimates.
+            navigation = null; maneuvers.clear(); instructionExpired = true
+            distance = null; road = null; seconds = null; meters = null
+            observe("lifecycle", "cleared", before, reason = "stale")
+        }
+    }
+    private fun clearRoute() {
+        route = false; index = null; distance = null; road = null; seconds = null; meters = null
+        lastRoute = null; maneuvers.clear(); navigation = null; instructionExpired = false
+    }
+    private fun publishRoute() {
+        val m = maneuvers[index]
+        navigation = if (route && m != null && lastRoute?.let { elapsedMs() - it < INSTRUCTION_STALE_MS } == true) CarPlayNavigationMetadata(m.type,m.side,distance,m.road ?: road,seconds,meters,m.junction,m.exitAngle,m.angles) else null
+    }
+    private fun navigationFrame(frame: Iap2Frame) {
+        val b = Iap2BodyReader.of(frame)
+        // accessoryd 24A446 @0x100177a28/@0x100177bf8: repeated U16 TLVs,
+        // not duplicate scalars. Route current-list (13) is one packed U16 array.
+        val repeated = if (frame.messageId == 0x5202) setOf(0, 10) else setOf(0)
+        require(b.list().filterNot { it.id in repeated }.map { it.id }.let { it.distinct().size == it.size })
+        repeated.forEach { id -> b.all(id).forEach { require(it.payload.size == 2) } }
+        if (frame.messageId == 0x5202) {
+            val id = b.u16(1); val type = b.u8(3); val side = b.optionalU8(8)
+            val name = text(b,4,null)
+            val junction = b.optionalU8(9)
+            val exitAngle = b.optionalI16(11)
+            val angles = b.all(10).takeIf { it.isNotEmpty() }?.map {
+                val raw = it.payload // exact two-byte width checked above
+                (((raw[0].toInt() and 255) shl 8) or (raw[1].toInt() and 255)).toShort().toInt()
+            }?.let { java.util.Collections.unmodifiableList(it) }
+            // Enforce the prior route deadline only after every field is validated.
+            tick()
+            if (maneuvers.size >= 8 && !maneuvers.containsKey(id)) {
+                // Future details must not evict the route's currently selected instruction.
+                maneuvers.keys.firstOrNull { it != index }?.let(maneuvers::remove)
+            }
+            maneuvers[id] = Maneuver(type,side,name,junction,exitAngle,angles)
+        } else {
+            val state = b.optionalU8(1)
+            val name = text(b,3,null)
+            val nextDistance = b.optionalU32(10)?.also { require(it <= Int.MAX_VALUE) }?.toInt()
+            val nextSeconds = b.optionalU64(6)?.also { require(it >= 0) }
+            val nextMeters = b.optionalU32(7)?.also { require(it <= Int.MAX_VALUE) }?.toInt()
+            val current = b.optionalU16List(13)?.also { require(it.size <= 8) }
+            if (state != null) require(state in 0..6) // accessoryd @0x10000443c; unknown stays rejected
+            // A recv may cross a deadline after the receiver's last tick. Resolve
+            // omitted-field inheritance against the post-expiry state, not old data.
+            tick()
+            if (state == 0 || state == 2) { clearRoute(); return }
+            if (current != null) index = current.firstOrNull()
+            if (state != null || current?.isNotEmpty() == true) {
+                if (!route) routeEpoch++
+                route = true
+            }
+            road = if (b.has(3)) name else road
+            distance = nextDistance ?: distance; seconds = nextSeconds ?: seconds; meters = nextMeters ?: meters
+            lastRoute = elapsedMs(); instructionExpired = false
+        }
+        publishRoute()
+    }
+    var media: CarPlayMediaMetadata? = null
+        private set
+    private var authenticated = false
+    private var retired = false
+    @Synchronized fun authenticate() { if (!retired) authenticated = true }
+    @Synchronized fun handle(frame: Iap2Frame): Boolean {
+        if (frame.messageId !in setOf(0x5001,0x5201,0x5202)) return false
+        if (frame.messageId != 0x5001) {
+            val before = navigation
+            val kind = if (frame.messageId == 0x5201) "route" else "maneuver"
+            val admitted = authenticated && !retired && frame.payload.size <= 16384
+            val success = admitted && runCatching { navigationFrame(frame) }.isSuccess
+            if (kind == "route") { if (success) parsedRoutes++ else failedRoutes++ }
+            else { if (success) parsedManeuvers++ else failedManeuvers++ }
+            // Diagnostic reads happen only after the unchanged parser accepted the frame.
+            val body = if (success && kind == "route") runCatching { Iap2BodyReader.of(frame) }.getOrNull() else null
+            val state = when (body?.optionalU8(1)) { 0 -> "stopped"; 1 -> "active"; 2 -> "arrived"; else -> "unknown" }
+            val list = body?.optionalU16List(13)
+            val current = when { list == null -> "absent"; list.isEmpty() -> "empty"; else -> "nonempty" }
+            val reason = when {
+                !success -> "none"
+                state == "stopped" -> "stop"
+                state == "arrived" -> "arrived"
+                current == "empty" -> "empty"
+                route && navigation == null -> "cache_miss"
+                else -> "none"
+            }
+            observe(kind, if (success) "parsed" else if (admitted) "failed" else "rejected", before, state, current, reason)
+            return true
+        }
+        if (!authenticated || retired || frame.payload.size > 16384) return true
+        val next = runCatching {
+            val b = Iap2BodyReader.of(frame)
+            unique(b)
+            val m = b.optionalGroup(0)?.also(::unique)
+            val p = b.optionalGroup(1)?.also(::unique)
+            val old = media ?: CarPlayMediaMetadata()
+            old.copy(title = text(m,1,old.title), artist = text(m,12,old.artist), album = text(m,6,old.album),
+                durationMillis = m?.optionalU32(4) ?: old.durationMillis,
+                elapsedMillis = p?.optionalU32(1) ?: old.elapsedMillis,
+                artworkTransferId = m?.optionalU8(26) ?: old.artworkTransferId,
+                playbackStatus = p?.optionalU8(0) ?: old.playbackStatus,
+                playing = if (p?.has(0) == true) when (p.u8(0)) {
+                    0, 2 -> false // stopped / paused, not a Boolean wire field
+                    1 -> true
+                    else -> null // seeking or unknown cannot be represented by this Boolean DTO
+                } else old.playing)
+        }.getOrNull() ?: return true
+        val trackChanged = media != null && (media?.title != next.title || media?.artist != next.artist || media?.album != next.album)
+        val hasArtReference = runCatching { Iap2BodyReader.of(frame).optionalGroup(0)?.has(26) == true }.getOrDefault(false)
+        val retained = if (trackChanged && !hasArtReference) next.copy(artworkTransferId = null) else next
+        if (trackChanged || media?.artworkTransferId != retained.artworkTransferId) cover = null
+        media = retained
+        return true
+    }
+    @Synchronized fun revoke() {
+        val before = navigation
+        retired = true; authenticated = false; media = null; cover = null; clearRoute()
+        if (before != null) observe("lifecycle", "cleared", before, reason = "revoke")
+    }
+    private fun unique(b: Iap2BodyReader) { require(b.list().map { it.id }.distinct().size == b.size) }
+    private fun text(b: Iap2BodyReader?, id: Int, old: String?): String? {
+        if (b == null || !b.has(id)) return old
+        require(b.raw(id).size <= 1024)
+        return b.string(id).ifEmpty { null }
+    }
+}

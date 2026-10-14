@@ -1,5 +1,6 @@
 ﻿package com.openautolink.app.session
 
+import android.content.res.Configuration
 import android.content.Context
 import android.media.AudioManager
 import android.os.SystemClock
@@ -10,8 +11,10 @@ import com.openautolink.app.audio.AudioStats
 import com.openautolink.app.audio.CallState
 import com.openautolink.app.audio.MicCaptureManager
 import com.openautolink.app.cluster.ClusterNavigationState
+import com.openautolink.app.diagnostics.EvTelemetryRecorder
 import com.openautolink.app.data.AppPreferences
 import com.openautolink.app.data.EvLearnedRateEstimator
+import com.openautolink.app.data.EvLearningActivationPolicy
 import com.openautolink.app.data.EvProfilesRepository
 import com.openautolink.app.diagnostics.DiagnosticLevel
 import com.openautolink.app.diagnostics.DiagnosticLog
@@ -20,22 +23,30 @@ import com.openautolink.app.diagnostics.RemoteDiagnosticsImpl
 import com.openautolink.app.diagnostics.TelemetryCollector
 import com.openautolink.app.input.GnssForwarder
 import com.openautolink.app.input.GnssForwarderImpl
+import com.openautolink.app.input.IgnitionMonitor
 import com.openautolink.app.input.ImuForwarder
 import com.openautolink.app.input.VehicleDataForwarder
-import com.openautolink.app.input.VehicleDataForwarderImpl
+import com.openautolink.app.input.ProcessVehicleDataRuntime
+import com.openautolink.app.media.GmMediaControlPolicy
 import com.openautolink.app.media.OalMediaBrowserService
 import com.openautolink.app.media.OalMediaSessionManager
 import com.openautolink.app.navigation.ManeuverState
 import com.openautolink.app.navigation.NavigationDisplay
 import com.openautolink.app.navigation.NavigationDisplayImpl
+import com.openautolink.app.navigation.VehicleEnergyForecast
+import com.openautolink.app.navigation.VehicleEnergyForecastPolicy
 import com.openautolink.app.transport.AudioPurpose
 import com.openautolink.app.transport.ConnectionState
 import com.openautolink.app.transport.ControlMessage
 import com.openautolink.app.transport.aasdk.AasdkSession
 import com.openautolink.app.transport.aasdk.AasdkSdrConfig
+import com.openautolink.app.transport.bluetooth.AaWirelessBtControl
 import com.openautolink.app.transport.usb.UsbConnectionManager
 import com.openautolink.app.video.DecoderState
+import com.openautolink.app.video.AutoDpiPolicy
+import com.openautolink.app.video.AutoVideoTouchPolicy
 import com.openautolink.app.video.MediaCodecDecoder
+import com.openautolink.app.video.SeedIdrThresholds
 import com.openautolink.app.video.VideoDecoder
 import com.openautolink.app.video.VideoStats
 import kotlinx.coroutines.CoroutineScope
@@ -66,8 +77,44 @@ class SessionManager(
     companion object {
         private const val TAG = "SessionManager"
 
+        /**
+         * How long to let a ByeBye flush before tearing the session down anyway.
+         *
+         * A single encrypted control frame on an already-open socket needs only
+         * milliseconds, so this is generous. It must stay short: on ignition-off
+         * the head unit may be seconds away from losing power, and a graceful
+         * goodbye is never worth delaying shutdown for.
+         */
+        private const val BYEBYE_TIMEOUT_MS = 400
+        private const val MASTER_MUTE_CHANGED_ACTION = "android.media.MASTER_MUTE_CHANGED_ACTION"
+        private const val STREAM_MUTE_CHANGED_ACTION = "android.media.STREAM_MUTE_CHANGED_ACTION"
+        private const val EXTRA_MASTER_VOLUME_MUTED = "android.media.EXTRA_MASTER_VOLUME_MUTED"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+
+        // aasdk SensorType ordinals (app/src/main/proto/oal/sensors.proto).
+        // Used to answer the phone's SensorStartRequest with current state.
+        private const val SENSOR_TYPE_SPEED = 3
+        private const val SENSOR_TYPE_PARKING_BRAKE = 7
+        private const val SENSOR_TYPE_GEAR = 8
+        private const val SENSOR_TYPE_NIGHT_MODE = 10
+        private const val SENSOR_TYPE_DRIVING_STATUS = 13
+        private const val SENSOR_TYPE_VEHICLE_ENERGY_MODEL = 23
+
+        // Activity-sourced UI-mode snapshot that can be published before
+        // SessionManager exists (ViewModel lazy creation path).
+        @Volatile
+        private var bootUiNightModeSnapshot: Boolean? = null
+
         @Volatile
         private var instance: SessionManager? = null
+
+        @Volatile
+        private var processEvLearnedEstimator: EvLearnedRateEstimator? = null
+
+        fun installEvLearnedEstimator(estimator: EvLearnedRateEstimator) {
+            processEvLearnedEstimator = estimator
+            instance?.evLearnedEstimator = estimator
+        }
 
         fun getInstance(scope: CoroutineScope, context: Context, audioManager: AudioManager): SessionManager {
             return instance ?: synchronized(this) {
@@ -76,12 +123,88 @@ class SessionManager(
         }
 
         fun instanceOrNull(): SessionManager? = instance
+
+        fun noteUiNightMode(night: Boolean) {
+            bootUiNightModeSnapshot = night
+            instance?.lastKnownUiNightMode = night
+        }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
+    /**
+     * Session work runs OFF the main thread.
+     *
+     * This scope drives the aasdk session, and much of that work enters JNI —
+     * nativeStopSession, nativeShutdownGracefully, nativeRequestKeyframe — which
+     * blocks until the native side releases its lock. On Dispatchers.Main that
+     * parks the UI thread and Android kills the app. The archive holds 18 ANRs
+     * back to 2026-06-26, and their last main-thread lines name this scope's
+     * work: "JniTransport stopping" (5), "Reconnecting AA session" (3),
+     * "Video stall — forcing reconnect" (4).
+     *
+     * Nothing here needs the main thread. The state it publishes is
+     * MutableStateFlow, which is thread-safe; WindowManager metrics are readable
+     * from any thread; and the GPS listener already passes an explicit main
+     * Looper. Compose collects the flows on its own dispatcher regardless.
+     */
+    private val scope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
 
     // aasdk JNI session -- native C++ handles AA protocol
     private var aasdkSession: AasdkSession? = null
+    private var retiringAasdkSession: AasdkSession? = null
+    private val wirelessAdmissionLock = Any()
+    private var wirelessSessionAdmission:
+        com.openautolink.app.transport.bluetooth.WppSessionAdmission.Token? = null
+    /** Serializes lifecycle interruption with the final WPP admission decision. */
+    private val transportStartInterruptLock = Any()
+    private var transportStartInterruptGeneration = 0L
+
+    private fun currentTransportStartGeneration(): Long =
+        synchronized(transportStartInterruptLock) { transportStartInterruptGeneration }
+
+    private fun interruptPendingTransportStart(reason: String) {
+        synchronized(transportStartInterruptLock) { transportStartInterruptGeneration += 1L }
+        aasdkSession?.cancelPendingWppTransportStart(reason)
+    }
+
+    private fun installWirelessSessionAdmissionIfCurrent(
+        transportMode: String,
+        wppInterfaceName: String,
+        expectedGeneration: Long,
+    ): com.openautolink.app.transport.bluetooth.WppSessionAdmission.Token? =
+        synchronized(transportStartInterruptLock) {
+            if (transportStartInterruptGeneration != expectedGeneration) null
+            else installWirelessSessionAdmission(transportMode, wppInterfaceName)
+        }
+
+    private fun installWirelessSessionAdmission(
+        transportMode: String,
+        wppInterfaceName: String,
+    ): com.openautolink.app.transport.bluetooth.WppSessionAdmission.Token =
+        synchronized(wirelessAdmissionLock) {
+            wirelessSessionAdmission?.let {
+                AaWirelessBtControl.clearSessionOwner(it)
+            }
+            AaWirelessBtControl.installSessionOwner(
+                transportMode,
+                wppInterfaceName.takeIf { transportMode == AppPreferences.DIRECT_TRANSPORT_WPP },
+            ).also { token ->
+                wirelessSessionAdmission = token
+            }
+        }
+
+    private fun clearWirelessSessionAdmission() {
+        synchronized(wirelessAdmissionLock) {
+            val token = wirelessSessionAdmission ?: return
+            wirelessSessionAdmission = null
+            com.openautolink.app.transport.bluetooth.AaWirelessBtControl.clearSessionOwner(token)
+        }
+    }
+
+    /** Rate-limit for the "no session, dropping input" warning. */
+    @Volatile
+    private var lastNoSessionWarnAt = 0L
+
+    private val NO_SESSION_WARN_INTERVAL_MS = 5_000L
 
     // Dedicated single-threaded dispatcher for video decode
     private val videoDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -95,6 +218,34 @@ class SessionManager(
             priority = Thread.MAX_PRIORITY
         }
     }.asCoroutineDispatcher()
+
+    private val sessionStateLock = Any()
+
+    private fun adoptSessionOwnership(session: AasdkSession) {
+        synchronized(sessionStateLock) { aasdkSession = session }
+    }
+
+    /** Caller must hold [sessionStateLock]. */
+    private fun revokeSessionOwnershipLocked(): AasdkSession? {
+        val current = aasdkSession
+        aasdkSession = null
+        if (current != null) retiringAasdkSession = current
+        return current
+    }
+
+    private fun completeSessionRetirement(session: AasdkSession?) {
+        synchronized(sessionStateLock) {
+            if (retiringAasdkSession === session) retiringAasdkSession = null
+        }
+    }
+
+    private fun stopRetiringSession(session: AasdkSession?) {
+        try {
+            session?.stop()
+        } finally {
+            completeSessionRetirement(session)
+        }
+    }
 
     private val _sessionState = MutableStateFlow(SessionState.IDLE)
     val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
@@ -114,6 +265,272 @@ class SessionManager(
     val reconnectAttempt: StateFlow<Int> = _reconnectAttempt.asStateFlow()
 
     // Video decoder
+    /**
+     * Invoked right after a new video decoder is created.
+     *
+     * Lets the UI attach a surface that already exists. Attaching only on a
+     * session-state change misses the case where the surface was recreated
+     * before the session started, which leaves a healthy stream decoding to
+     * nothing.
+     */
+    @Volatile
+    var onDecoderCreated: (() -> Unit)? = null
+
+    /**
+     * The surface the UI last published, kept across decoder recreations.
+     *
+     * The decoder lives in this singleton; the surface belongs to an
+     * activity-scoped ViewModel. Their lifecycles are independent, so a callback
+     * from one into the other loses the surface whenever the ordering flips.
+     */
+    @Volatile
+    private var lastKnownSurface: Triple<android.view.Surface, Int, Int>? = null
+
+    /** Ownership token for callbacks emitted by replaceable decoder instances. */
+    private val videoDecoderGeneration = java.util.concurrent.atomic.AtomicLong(0)
+
+    /**
+     * Decoder settings from the last full session setup, for rebuilding one.
+     *
+     * Seeded from AppPreferences' own defaults, not MediaCodecDecoder's
+     * constructor defaults — those disagree on scaling mode (the decoder
+     * defaults to letterbox, the app to crop), and the app's value is the one
+     * the user is actually running.
+     */
+    @Volatile
+    private var lastCodecPreference: String = AppPreferences.DEFAULT_VIDEO_CODEC
+
+    @Volatile
+    private var lastScalingMode: String = AppPreferences.DEFAULT_VIDEO_SCALING_MODE
+
+    @Volatile
+    private var lastSeedIdrThresholds = SeedIdrThresholds()
+
+    @Volatile
+    private var lastVolumeOffsetMedia: Int = 0
+
+    @Volatile
+    private var lastVolumeOffsetNavigation: Int = 0
+
+    @Volatile
+    private var lastVolumeOffsetAssistant: Int = 0
+
+    /**
+     * Reject dead/stale Surface objects before they become the singleton's cached
+     * output target. A stale target must not provoke a destructive session restart.
+     */
+    fun publishSurface(surface: android.view.Surface?, width: Int, height: Int) {
+        val validSurface = surface?.takeIf { it.isValid && width > 0 && height > 0 }
+        lastKnownSurface = validSurface?.let { Triple(it, width, height) }
+        if (surface != null && validSurface == null) {
+            OalLog.w(TAG, "Ignoring invalid video surface ${width}x${height}")
+            return
+        }
+        if (validSurface != null) {
+            com.openautolink.app.wake.PreWakeMonitor.reportSurfaceReady(width, height)
+        }
+        // attach() configures or swaps the MediaCodec output surface, which
+        // blocks on the codec — and this is called from SurfaceView callbacks on
+        // the main thread. One archived ANR's last main-thread line is exactly
+        // "Surface attached", immediately after a forced reconnect began tearing
+        // the session down on another thread.
+        if (validSurface != null) {
+            scope.launch { _videoDecoder?.attach(validSurface, width, height) }
+        }
+    }
+
+    /**
+     * Guarantee a video decoder exists before a native session starts.
+     *
+     * stop() releases the decoder and nulls it (ignition off does exactly that),
+     * but the Bluetooth-handshake dial reaches the transport directly through
+     * AasdkSession.startTcp() and never re-runs the full session setup where the
+     * decoder is built. The result was a native session with no decoder at all:
+     *
+     *     15:36:44  Starting native aasdk session
+     *     15:36:44  Cannot attach surface: pendingSurface=true decoder=false
+     *
+     * Every frame arrived and was discarded — a black screen behind a healthy
+     * stream. Save & Reconnect appeared to "fix" it only because that path does
+     * go through the full setup and therefore built a decoder.
+     */
+    /**
+     * Guarantee an audio player exists before a session starts.
+     *
+     * stop() releases and nulls it, and the recovery path never re-runs the full
+     * setup that creates one — the same asymmetry that left the video decoder
+     * null. Frames would then arrive and be dropped by `_audioPlayer?.` with no
+     * trace, and audioStats (which reads from the player) would show nothing,
+     * making it look as though no audio was ever sent.
+     */
+    private fun ensureAudioPlayer() {
+        if (_audioPlayer != null) return
+        OalLog.i(TAG, "No audio player for this session — creating one")
+        _audioPlayer = audioManager?.let { AudioPlayerImpl(it) }
+        _audioPlayer?.initialize()
+        (_audioPlayer as? AudioPlayerImpl)?.coordinator?.let { coord ->
+            coord.volumeOffsetMedia = lastVolumeOffsetMedia
+            coord.volumeOffsetNavigation = lastVolumeOffsetNavigation
+            coord.volumeOffsetAssistant = lastVolumeOffsetAssistant
+        }
+        _telemetryCollector?.audioPlayer = _audioPlayer
+    }
+
+    /** Collectors bound to one AasdkSession, cancelled when it is replaced. */
+    private var sessionCollectors: kotlinx.coroutines.Job? = null
+    private var forecastExpiryJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * Subscribe to everything a session produces: frames, control messages,
+     * codec negotiation, reconnect counters.
+     *
+     * These used to be launched inline in the full session setup, which meant
+     * they bound to whichever AasdkSession existed at that moment. A transport
+     * restart creates a new native session without re-running that setup, so the
+     * collectors stayed attached to the old one and the new session's output went
+     * nowhere. Audio was the visible symptom — channels negotiated, codec agreed,
+     * "Audio start" received, and not one frame reaching the player — but it is
+     * the same fault that produced a black screen (no decoder), a blank screen
+     * (no surface), and dead touch (no session reference) in earlier releases.
+     *
+     * Four instances of one pattern. Rebinding in a single place means the next
+     * thing added to a session cannot silently miss a restart.
+     */
+    private fun bindSessionCollectors(session: AasdkSession) {
+        sessionCollectors?.cancel()
+        val telemetryToken = session.evTelemetryToken
+        EvTelemetryRecorder.instance.session(telemetryToken)
+        sessionCollectors = scope.launch {
+            launch {
+                val ctx = context ?: return@launch
+                val prefs = AppPreferences.getInstance(ctx)
+                // Diagnostic-only desired settings. Do NOT initialize the dormant runtime observer.
+                kotlinx.coroutines.flow.combine(listOf(
+                    prefs.evTuningEnabled, prefs.evDrivingMode, prefs.evDrivingWhPerKm,
+                    prefs.evDrivingMultiplierPct, prefs.evAuxWhPerKmX10, prefs.evAeroCoefX100,
+                    prefs.evReservePct, prefs.evMaxChargeKw, prefs.evMaxDischargeKw, prefs.evUseEpaBaseline,
+                )) { values -> values.toList() }.collect { values ->
+                    evTelemetryRequested = listOf("enabled", "mode", "drivingWhPerKm", "multiplierPct",
+                        "auxWhPerKmX10", "aeroCoefX100", "reservePct", "maxChargeKw", "maxDischargeKw", "useEpaBaseline")
+                        .zip(values).toMap()
+                    EvTelemetryRecorder.instance.event(telemetryToken, "requested_settings",
+                        mapOf("requested" to evTelemetryRequested))
+                }
+            }
+            // Mirror per-session reconnect-attempt counter so observers (UI
+            // banner, 3-failure picker escalation) don't have to track
+            // AasdkSession identity.
+            launch {
+                session.reconnectAttempt.collect { attempt ->
+                    _reconnectAttempt.value = attempt
+                    // Also refresh the status message so the banner updates when
+                    // the attempt counter advances without an accompanying state
+                    // change.
+                    if (attempt > 0 && _sessionState.value != SessionState.STREAMING) {
+                        _statusMessage.value = "Reconnecting (attempt $attempt)…"
+                    }
+                }
+            }
+            launch {
+                session.controlMessages.collect { message ->
+                    lastActiveTimestamp = SystemClock.elapsedRealtime()
+                    handleControlMessage(session, message)
+                }
+            }
+            launch {
+                session.vehicleEnergyForecast.collect { forecast ->
+                    forecastExpiryJob?.cancel()
+                    _vehicleEnergyForecast.value = forecast
+                    ClusterNavigationState.vehicleEnergyForecast.value = forecast
+                    forecastExpiryJob = if (forecast != null) {
+                        scope.launch {
+                            delay(VehicleEnergyForecastPolicy.MAX_AGE_MS)
+                            if (_vehicleEnergyForecast.value === forecast) {
+                                DiagnosticLog.i("vem", "Maps forecast expired after 120s")
+                                _vehicleEnergyForecast.value = null
+                                ClusterNavigationState.vehicleEnergyForecast.value = null
+                            }
+                        }
+                    } else null
+                }
+            }
+            launch(videoDispatcher) {
+                session.videoFrames.collect { frame ->
+                    lastVideoFrameArrivedMs = SystemClock.elapsedRealtime()
+                    _videoDecoder?.onFrame(frame)
+                }
+            }
+            launch {
+                session.negotiatedCodecType.collect { codecType ->
+                    if (codecType > 0) {
+                        (_videoDecoder as? com.openautolink.app.video.MediaCodecDecoder)
+                            ?.setNegotiatedCodec(codecType)
+                    }
+                }
+            }
+            launch(audioDispatcher) {
+                session.audioFrames.collect { frame ->
+                    _audioPlayer?.onAudioFrame(frame)
+                }
+            }
+        }
+    }
+
+    private fun createVideoDecoder(
+        codecPreference: String,
+        scalingMode: String,
+        seedIdrThresholds: SeedIdrThresholds,
+    ): MediaCodecDecoder {
+        val decoderGeneration = videoDecoderGeneration.incrementAndGet()
+        return MediaCodecDecoder(
+            codecPreference = codecPreference,
+            scalingMode = scalingMode,
+            seedIdrThresholds = seedIdrThresholds,
+            onSessionRestartNeeded = { reason ->
+                val targetSession = aasdkSession
+                OalLog.w(TAG, "Decoder cannot recover the output surface in-place — $reason")
+                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    if (decoderGeneration != videoDecoderGeneration.get()) {
+                        OalLog.i(TAG, "Ignoring surface recovery from stale decoder generation $decoderGeneration")
+                        return@launch
+                    }
+                    if (targetSession == null || aasdkSession !== targetSession) {
+                        OalLog.i(TAG, "Ignoring surface recovery from a replaced session")
+                        return@launch
+                    }
+                    targetSession.forceReconnect(reason)
+                }
+            },
+        )
+    }
+
+    fun ensureVideoDecoder() {
+        if (_videoDecoder != null) {
+            // Say the decoder is fine AND whether it can draw. A decoder with no
+            // surface produced a black screen behind a perfectly healthy stream,
+            // and nothing in the log said so.
+            val hasSurface = lastKnownSurface != null
+            if (!hasSurface) {
+                OalLog.w(TAG, "CONNECT SUMMARY: decoder exists but has NO SURFACE — " +
+                        "video will decode to nothing (black screen)")
+            }
+            return
+        }
+        OalLog.i(TAG, "No video decoder for this session — creating one")
+        _videoDecoder = createVideoDecoder(
+            lastCodecPreference,
+            lastScalingMode,
+            seedIdrThresholds = lastSeedIdrThresholds,
+        )
+        lastKnownSurface?.let { (surface, w, h) ->
+            if (surface.isValid) {
+                OalLog.i(TAG, "Attaching the last known surface to the new decoder")
+                _videoDecoder?.attach(surface, w, h)
+            }
+        }
+        onDecoderCreated?.invoke()
+    }
+
     private var _videoDecoder: VideoDecoder? = null
     val videoDecoder: VideoDecoder? get() = _videoDecoder
     val videoStats: StateFlow<VideoStats>? get() = _videoDecoder?.stats
@@ -126,9 +543,9 @@ class SessionManager(
     val touchWidth: StateFlow<Int> = _touchWidth.asStateFlow()
     val touchHeight: StateFlow<Int> = _touchHeight.asStateFlow()
 
-    // Last density we sent in the SDR. Diagnostic-only — surfaced in the
-    // Stats-for-nerds overlay so the user can see what auto-DPI picked vs.
-    // their manual slider. 0 until the first session has built its SDR.
+    // Base density calculated from the saved resolution. In auto negotiation,
+    // native derives the actual value per advertised tier. Diagnostic-only;
+    // 0 until the first session has built its SDR.
     private val _effectiveDpi = MutableStateFlow(0)
     val effectiveDpi: StateFlow<Int> = _effectiveDpi.asStateFlow()
 
@@ -160,6 +577,26 @@ class SessionManager(
     @Volatile private var renderRectHPx: Int = 0
     @Volatile private var panelDensityDpi: Int = 0
     @Volatile private var lastDisplayMode: String = AppPreferences.DEFAULT_DISPLAY_MODE
+    /** True once the renderer has measured, so auto-DPI can be computed. */
+    val hasRenderRect: Boolean get() = renderRectWPx > 0 && renderRectHPx > 0
+
+    /**
+     * Wait (briefly) for the renderer to report its size.
+     *
+     * Auto-DPI needs the render rect, which Compose measures. Starting a session
+     * before that ships the user's MANUAL dpi to the phone instead, and the whole
+     * projected UI comes up at the wrong scale until something forces a rebuild.
+     */
+    suspend fun awaitRenderRect(timeoutMs: Long = 3_000): Boolean {
+        if (hasRenderRect) return true
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(50)
+            if (hasRenderRect) return true
+        }
+        return false
+    }
+
     fun setRenderRect(widthPx: Int, heightPx: Int, panelDpi: Int, displayMode: String? = null) {
         renderRectWPx = widthPx.coerceAtLeast(0)
         renderRectHPx = heightPx.coerceAtLeast(0)
@@ -176,6 +613,14 @@ class SessionManager(
     private var _micCaptureManager: MicCaptureManager? = null
     private var micSource: String = "car"
 
+    // HFP RFCOMM "presence" advertiser — mirrors headunit-revived's trick of
+    // listening on the Hands-Free Profile UUID so the phone sees an
+    // HFP-advertising device during BT scan. We never speak HFP AT commands
+    // and never accept SCO; this is purely for discovery/handshake. See
+    // [com.openautolink.app.transport.bluetooth.HfpPresenceServer].
+    private var _hfpPresence: com.openautolink.app.transport.bluetooth.HfpPresenceServer? = null
+
+
     val callState: StateFlow<CallState>? get() = _audioPlayer?.callState
 
     // GNSS forwarder
@@ -183,8 +628,9 @@ class SessionManager(
 
     // Vehicle data forwarder
     private var _vehicleDataForwarder: VehicleDataForwarder? = null
+    private var processVehicleAttachment: com.openautolink.app.input.ProcessVehicleDataCoordinator.SessionAttachment? = null
     val vehicleData: StateFlow<ControlMessage.VehicleData>?
-        get() = _vehicleDataForwarder?.latestVehicleData
+        get() = ProcessVehicleDataRuntime.latestVehicleData()
 
     /**
      * Throttle state for [DiagnosticLog] energy-model spam. The vehicle
@@ -227,13 +673,16 @@ class SessionManager(
      *  is available; null on the (rare) early ticks before that. The UI
      *  reads the same singleton directly via [EvLearnedRateEstimator.getInstance]
      *  so the EV screen works even when no session has started. */
-    private var evLearnedEstimator: EvLearnedRateEstimator? = null
+    private var evLearnedEstimator: EvLearnedRateEstimator? = processEvLearnedEstimator
     val evLearnedSnapshot: StateFlow<EvLearnedRateEstimator.Snapshot>?
         get() = evLearnedEstimator?.activeSnapshot
 
     fun resetEvLearnedRate() {
         val snapshot = evLearnedEstimator?.activeSnapshot?.value
-        evLearnedEstimator?.reset(snapshot?.key)
+        scope.launch {
+            val result = evLearnedEstimator?.reset(snapshot?.key) ?: return@launch
+            DiagnosticLog.i("ev_learned", "session reset outcome=$result")
+        }
     }
 
     // IMU forwarder
@@ -241,10 +690,17 @@ class SessionManager(
 
     // Direct mode location listener
     private var _directLocationListener: android.location.LocationListener? = null
+    private var gpsForwardingEnabled: Boolean = true
 
     // Navigation display
     private val _navigationDisplay: NavigationDisplay = NavigationDisplayImpl()
     val navigationDisplay: NavigationDisplay get() = _navigationDisplay
+
+    private val _vehicleEnergyForecast = MutableStateFlow<VehicleEnergyForecast?>(null)
+    val vehicleEnergyForecast: StateFlow<VehicleEnergyForecast?> =
+        _vehicleEnergyForecast.asStateFlow()
+    private val _vehicleBatteryCapacityWh = MutableStateFlow(0)
+    val vehicleBatteryCapacityWh: StateFlow<Int> = _vehicleBatteryCapacityWh.asStateFlow()
 
     // Diagnostics
     private var _remoteDiagnostics: RemoteDiagnosticsImpl? = null
@@ -297,6 +753,41 @@ class SessionManager(
     /** Get the current default phone name. */
     fun getDefaultPhoneName(): String = _defaultPhoneName
 
+    /** True while an exact WPP session token owns the process-scoped advertiser. */
+    fun hasCurrentWppOwner(): Boolean = AaWirelessBtControl.hasCurrentWppOwner()
+
+    /**
+     * Re-check wake admission inside the lifecycle owner instead of transporting
+     * a suspend callback across coroutine/default-argument state machines. The
+     * 0.1.465 carried source=ignition into this owner while the compiled
+     * callback argument was null, so no WPP owner was created.
+     */
+    private suspend fun currentWppRearmRejection(
+        wppRearmSource: String?,
+        stage: String,
+    ): String? {
+        if (wppRearmSource == null) return null
+        val ctx = context
+        val rejection = if (ctx == null) {
+            "context-missing"
+        } else {
+            val currentTransport = AppPreferences.getInstance(ctx).directTransport.first()
+            when {
+                externalUsbTransport -> "transient-usb-owner"
+                currentTransport != AppPreferences.DIRECT_TRANSPORT_WPP -> "transport-changed"
+                IgnitionMonitor.isOffOrLocked() -> "ignition-off"
+                sessionState.value != SessionState.IDLE -> "session-not-idle"
+                AaWirelessBtControl.hasCurrentWppOwner() -> "session-owner-active"
+                else -> null
+            }
+        }
+        OalLog.i(
+            TAG,
+            "WPP rearm admission checked locally: source=$wppRearmSource stage=$stage result=${rejection ?: "accepted"}",
+        )
+        return rejection
+    }
+
     /** Clear the default phone — next connection will pick any phone. */
     fun clearDefaultPhone() {
         _defaultPhoneName = ""
@@ -308,10 +799,14 @@ class SessionManager(
 
     /** Switch phone: disconnect, restart discovery in chooser mode. */
     fun switchPhone() {
-        stop()
+        scope.launch { stop() }
     }
 
-    // Media session
+    // Media session. Holds a reference to the process-wide singleton (created
+    // in OalApplication, not here). SessionManager only pushes metadata /
+    // playback updates and resets the tile to idle on teardown — it never
+    // creates or releases the session, so the cluster's token binding survives
+    // across connects, sleep/wake, and phone switches.
     private var _mediaSessionManager: OalMediaSessionManager? = null
     /** Cache of the most recently observed [ControlMessage.MediaMetadata] so
      *  we can replay it to the cluster on reconnect. The phone sends metadata
@@ -327,19 +822,61 @@ class SessionManager(
     // tick is wasted IPC at best, and at worst it might cause the phone to
     // re-render UI (e.g. NIGHT_MODE → AA theme change) too frequently. We
     // only forward to native when the value differs from the last sent.
-    // Reset to null on session start so the very first tick always fires.
+    // Reset to null on every new phone session so the very first tick always fires.
+    @Volatile private var lastKnownUiNightMode: Boolean? = bootUiNightModeSnapshot
     @Volatile private var lastSentNightMode: Boolean? = null
     @Volatile private var lastSentParkingBrake: Boolean? = null
     @Volatile private var lastSentDriving: Boolean? = null
+    /**
+     * When true, the phone is always told the car is parked, regardless of the
+     * real VHAL gear. Off by default (real state is forwarded). Issue #61.
+     */
+    @Volatile private var alwaysInPark: Boolean = AppPreferences.DEFAULT_ALWAYS_IN_PARK
+    @Volatile private var alwaysInParkObserverStarted = false
     @Volatile private var lastSentGearRaw: Int? = null
 
     // Cluster manager
     private var _clusterManager: com.openautolink.app.cluster.ClusterManager? = null
 
+    private val startMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile private var lifecycleGeneration = 0L
+
+    /** Caller must already hold [startMutex]. */
+    private suspend fun rollbackLifecycleFailure(
+        phase: String,
+        error: Throwable,
+        cancelObserveJob: Boolean = true,
+    ) {
+        OalLog.e(TAG, "$phase lifecycle failed: ${error.message} — rolling back")
+        try {
+            stopWhileLifecycleLocked(cancelObserveJob = cancelObserveJob)
+        } catch (cleanupError: Exception) {
+            error.addSuppressed(cleanupError)
+            OalLog.e(TAG, "$phase rollback failed: ${cleanupError.message}")
+        }
+    }
+
     private var observeJob: Job? = null
     private var decoderWatchJob: Job? = null
     private var keyframeWatchJob: Job? = null
     private var callStateJob: Job? = null
+    private var videoStallWatchJob: Job? = null
+
+    // -- Video-stall watchdog state --
+    // Wall-clock (elapsedRealtime) of the last video frame that ARRIVED from the
+    // phone (bumped in the videoFrames collector). Distinct from decode success:
+    // catches the "frames simply stop arriving" freeze (half-open TCP / phone
+    // AA video-flow wedge) that watchKeyframeNeeds cannot — that only fires on a
+    // decode FAILURE. See report 2026-06-23_1700 + 0.1.364 log 2026-07-20
+    // (great drive → froze, phone showed disconnected while still on car WiFi,
+    // caught only by the native 9s ping timeout with no recovery).
+    @Volatile private var lastVideoFrameArrivedMs = 0L
+    // Set true while the user has navigated away / screen is off, so the
+    // watchdog does not false-fire on a legitimate pause (cf. #43).
+    @Volatile private var isGoingIdle = false
+    private val VIDEO_STALL_KEYFRAME_MS = 4_000L    // no frame this long → nudge keyframe
+    private val VIDEO_STALL_RECONNECT_MS = 7_000L   // still no frame → force reconnect
+    private val VIDEO_STALL_WARMUP_MS = 6_000L      // grace after STREAMING before arming
 
     // Track last known active time for sleep/wake detection.
     // Single source of truth, updated on:
@@ -371,20 +908,268 @@ class SessionManager(
     private val WAKE_DEDUPE_MS = 2_000L
     /** Wake gap beyond which the current TCP socket is presumed dead and we force a reconnect. */
     private val LONG_WAKE_FORCE_RECONNECT_MS = 30_000L
+
+    /**
+     * Video newer than this proves the transport survived the gap.
+     *
+     * Generous, because the phone throttles encoding hard on a static screen —
+     * measured windows of 2s at ~75kbps — so a short threshold would read a
+     * healthy-but-idle stream as dead.
+     */
+    private val TRANSPORT_ALIVE_FRAME_WINDOW_MS = 10_000L
     /** Last elapsedRealtime we ran the full wake handler for. Used for dedupe. */
     @Volatile private var lastWakeHandledAtMs = 0L
 
     /** Reentrancy guard for reconnect() so rapid Save&Reconnect taps coalesce. */
     @Volatile private var reconnectInProgress = false
 
+    /** When the current reconnect began, so the guard above cannot latch. */
+    @Volatile private var reconnectStartedAt = 0L
+
+    /** Longest a reconnect can plausibly take before it is presumed dead. */
+    private val RECONNECT_MAX_MS = 60_000L
+
     /** SCREEN_OFF/_ON receiver registration tracker. */
     private var screenReceiver: android.content.BroadcastReceiver? = null
+    /** Process-scope state for built-in GM media controls and mute synchronization. */
+    private val gmMediaControlLock = Any()
+    private var muteStateReceiver: android.content.BroadcastReceiver? = null
+    @Volatile private var lastKnownMasterMuted = false
+    @Volatile private var lastDeliveredHuMuted: Boolean? = null
 
-    fun start(
+    private fun currentUiNightMode(): Boolean? {
+        val nightMask = context?.resources?.configuration?.uiMode?.and(Configuration.UI_MODE_NIGHT_MASK)
+            ?: return null
+        return when (nightMask) {
+            Configuration.UI_MODE_NIGHT_YES -> true
+            Configuration.UI_MODE_NIGHT_NO -> false
+            else -> null
+        }
+    }
+
+    private fun resetLatchedVehicleSensorState(reason: String) {
+        lastSentNightMode = null
+        lastSentParkingBrake = null
+        lastSentDriving = null
+        lastSentGearRaw = null
+        OalLog.d(TAG, "Reset latched vehicle sensor state: $reason")
+    }
+
+    /**
+     * Observe the "always in park" override. Started from [start] so it is live
+     * for the whole session; toggling mid-session re-pushes driving status so
+     * the phone reacts without a reconnect. Issue #61.
+     */
+    private fun observeAlwaysInPark() {
+        if (alwaysInParkObserverStarted) return
+        val ctx = context ?: return
+        alwaysInParkObserverStarted = true
+        val prefs = AppPreferences.getInstance(ctx)
+        scope.launch {
+            prefs.alwaysInPark.collect { enabled ->
+                val changed = alwaysInPark != enabled
+                alwaysInPark = enabled
+                if (changed) {
+                    val real = _vehicleDataForwarder?.latestVehicleData?.value?.driving ?: false
+                    val driving = if (enabled) false else real
+                    lastSentDriving = driving
+                    aasdkSession?.sendDrivingStatus(driving)
+                    DiagnosticLog.i("vhal", "alwaysInPark=$enabled — re-pushed driving=$driving (real=$real)")
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun ensureVehicleDataForwarder(): VehicleDataForwarder? {
+        processVehicleAttachment = ProcessVehicleDataRuntime.attachSessionConsumer(::forwardVehicleData)
+        return ProcessVehicleDataRuntime.forwarderOrNull()?.also { _vehicleDataForwarder = it }
+    }
+
+    private fun detachProcessVehicleSession() {
+        val attachment = synchronized(this) {
+            processVehicleAttachment.also { processVehicleAttachment = null }
+        }
+        if (attachment != null) ProcessVehicleDataRuntime.onSessionLifecycleBoundary(attachment)
+    }
+
+    @Volatile private var evTelemetryRequested: Map<String, Any?> = emptyMap()
+
+    private fun forwardVehicleData(vd: ControlMessage.VehicleData) {
+        val now = SystemClock.elapsedRealtime()
+        val session = aasdkSession ?: return
+        if (EvTelemetryRecorder.instance.enabled) {
+            val learned = evLearnedEstimator?.activeSnapshot?.value
+            val runtime = evLearnedEstimator?.runtimeState?.value
+            val activation = currentEvLearningActivation(learned?.usable == true)
+            EvTelemetryRecorder.instance.vehicle(session.evTelemetryToken, vd, mapOf(
+                "requestedSettings" to evTelemetryRequested,
+                "requested" to activation.requestedMode,
+                "learnerReady" to activation.learnerReady,
+                "wireEffective" to activation.wireEffectiveMode,
+                "safetyHolds" to activation.safetyHolds.toList(),
+                "droppedCommands" to runtime?.droppedCommands,
+                "observerStarted" to evTuningObserverStarted,
+                "drivingWhPerKm" to evDrivingWhPerKm, "multiplierPct" to evDrivingMultiplierPct,
+                "auxWhPerKmX10" to evAuxWhPerKmX10, "aeroCoefX100" to evAeroCoefX100,
+                "reservePct" to evReservePct, "maxChargeKw" to evMaxChargeKw,
+                "maxDischargeKw" to evMaxDischargeKw, "useEpaBaseline" to evUseEpaBaseline,
+                "epaDrivingWhPerKm" to epaDrivingWhPerKm, "epaMaxChargeKw" to epaMaxChargeKw,
+                "learnerState" to if (learned == null) "inactive_not_initialized" else "initialized",
+                "learnerWhPerKm" to learned?.whPerKm, "learnerSampleKm" to learned?.sampleKm,
+                "learnerUsable" to learned?.usable, "learnerLastTickStatus" to learned?.lastTickStatus,
+                "learnerLastUpdateMs" to learned?.lastUpdateMs,
+                "learnerAcceptedRejectedCounts" to "not_exposed_by_existing_estimator"))
+        }
+        vd.speedKmh?.let { session.sendSpeed((it / 3.6f * 1000).toInt()) }
+        // Edge-trigger low-cadence properties so each transition fires once.
+        vd.gearRaw?.let {
+            if (lastSentGearRaw != it) { lastSentGearRaw = it; session.sendGear(it) }
+        }
+        vd.parkingBrake?.let {
+            if (lastSentParkingBrake != it) { lastSentParkingBrake = it; session.sendParkingBrake(it) }
+        }
+        vd.nightMode?.let {
+            if (lastSentNightMode != it) { lastSentNightMode = it; session.sendNightMode(it) }
+        }
+        vd.driving?.let {
+            val driving = if (alwaysInPark) false else it
+            if (lastSentDriving != driving) {
+                lastSentDriving = driving
+                session.sendDrivingStatus(driving)
+            }
+        }
+        if (vd.fuelLevelPct != null || vd.rangeKm != null) {
+            session.sendFuel(
+                vd.fuelLevelPct ?: 0,
+                ((vd.rangeKm ?: 0f) * 1000).toInt(),
+                vd.lowFuel ?: false,
+            )
+        }
+        vd.rpmE3?.let { session.sendRpm(it) }
+        if (vd.evBatteryLevelWh != null || vd.evBatteryCapacityWh != null) {
+            val batteryWh = vd.evBatteryLevelWh?.toInt() ?: 0
+            val capacityWh = vd.evBatteryCapacityWh?.toInt() ?: 0
+            val rangeM = ((vd.rangeKm ?: 0f) * 1000).toInt()
+            val chargeW = vd.evChargeRateW?.toInt() ?: 0
+            if (capacityWh > 0) {
+                _vehicleBatteryCapacityWh.value = capacityWh
+                ClusterNavigationState.batteryCapacityWh = capacityWh
+            }
+            refreshEvProfileLookup(vd)
+            val movedBattery = kotlin.math.abs(batteryWh - lastVemBatteryWh) >= 100
+            val movedRange = kotlin.math.abs(rangeM - lastVemRangeM) >= 500
+            val movedCharge = kotlin.math.abs(chargeW - lastVemChargeW) >= 100
+            val firstEmit = lastVemLogMs == 0L
+            val staleEnough = (now - lastVemLogMs) >= VEM_LOG_MIN_GAP_MS
+            val logVemInfo = firstEmit || movedBattery || movedRange || movedCharge || staleEnough
+            if (logVemInfo) {
+                DiagnosticLog.i(
+                    "vem",
+                    "sendEnergyModel: level=${batteryWh}Wh cap=${capacityWh}Wh range=${rangeM}m charge=${chargeW}W${evTuningSummary(batteryWh, rangeM)}",
+                )
+                lastVemLogMs = now
+                lastVemBatteryWh = batteryWh
+                lastVemRangeM = rangeM
+                lastVemChargeW = chargeW
+            }
+            sendEnergyModelWithTuning(session, batteryWh, capacityWh, rangeM, chargeW, logVemInfo)
+        }
+    }
+
+    /**
+     * The phone subscribed to a sensor type. Push current vehicle state now.
+     *
+     * Gearhead defaults driving status to FULLY_RESTRICTED(31) and only leaves
+     * that state on a real sample; a parked car emits no VHAL change events, so
+     * a change-driven pipeline never answers and Maps blocks the keyboard for
+     * the whole session. The latches are cleared first because the initial
+     * VHAL burst fires ~130ms BEFORE the sensor channel opens — those sends are
+     * dropped by the native `!streaming_ || !sensorChannel_` guard, yet still
+     * recorded as sent, which would otherwise suppress this re-push. Issue #61.
+     */
+    private fun onPhoneSubscribedSensor(sensorType: Int) {
+        if (sensorType == SENSOR_TYPE_VEHICLE_ENERGY_MODEL) {
+            sendCurrentEnergyModel("sensor-subscribe")
+            return
+        }
+        val session = aasdkSession ?: return
+        val vd = _vehicleDataForwarder?.latestVehicleData?.value
+        resetLatchedVehicleSensorState("sensor_subscribe_$sensorType")
+        when (sensorType) {
+            SENSOR_TYPE_DRIVING_STATUS -> {
+                // Default to "parked" when VHAL has not reported a gear yet.
+                // Being wrong here is strictly safer than silence: silence is
+                // read by the phone as fully restricted, and a real gear change
+                // corrects it within one VHAL event.
+                val driving = if (alwaysInPark) false else (vd?.driving ?: false)
+                lastSentDriving = driving
+                session.sendDrivingStatus(driving)
+                DiagnosticLog.i("vhal", "pushed driving=$driving on subscribe (gear=${vd?.gearRaw})")
+            }
+            SENSOR_TYPE_GEAR -> vd?.gearRaw?.let {
+                lastSentGearRaw = it; session.sendGear(it)
+            }
+            SENSOR_TYPE_PARKING_BRAKE -> vd?.parkingBrake?.let {
+                lastSentParkingBrake = it; session.sendParkingBrake(it)
+            }
+            SENSOR_TYPE_NIGHT_MODE -> {
+                val night = vd?.nightMode ?: lastKnownUiNightMode ?: currentUiNightMode()
+                night?.let { lastSentNightMode = it; session.sendNightMode(it) }
+            }
+            SENSOR_TYPE_SPEED -> vd?.speedKmh?.let {
+                session.sendSpeed((it / 3.6f * 1000).toInt())
+            }
+        }
+    }
+
+    private fun seedCurrentUiNightMode(reason: String) {
+        // Prefer Activity-reported state. Application-context config can be
+        // stale on AAOS and default to day mode until a config callback fires.
+        val night = lastKnownUiNightMode ?: currentUiNightMode()
+        if (night == null) {
+            OalLog.d(TAG, "UI night mode unknown — skipping seed ($reason)")
+            return
+        }
+        lastKnownUiNightMode = night
+        val session = aasdkSession ?: return
+        lastSentNightMode = night
+        OalLog.i(TAG, "UI night mode → $night (reason=$reason)")
+        session.sendNightMode(night)
+    }
+
+    /** Only the ViewModel's unified USB owner enables externally supplied AA pipes. */
+    @Volatile var externalUsbTransport: Boolean = false
+    private val detachedExternalUsb = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<com.openautolink.app.transport.aasdk.AasdkTransportPipe, Boolean>())
+
+    suspend fun acceptUsbTransport(pipe: com.openautolink.app.transport.aasdk.AasdkTransportPipe): Boolean {
+        startMutex.lock()
+        try {
+            val session = aasdkSession
+            if (detachedExternalUsb.remove(pipe) == true || session == null || !externalUsbTransport ||
+                com.openautolink.app.carplay.CarPlayOwnership.process.blocksAndroidAuto) {
+                pipe.close()
+                return false
+            }
+            session.acceptUsbTransport(pipe)
+            return session.connectionState.value != ConnectionState.DISCONNECTED
+        } finally { startMutex.unlock() }
+    }
+
+    fun detachUsbTransport(pipe: com.openautolink.app.transport.aasdk.AasdkTransportPipe, retired: () -> Unit) {
+        detachedExternalUsb[pipe] = true
+        val session = synchronized(sessionStateLock) { aasdkSession ?: retiringAasdkSession }
+        if (session == null) { pipe.close(); retired() }
+        else session.detachUsbTransport(pipe, retired)
+    }
+
+    suspend fun start(
         codecPreference: String = "h264",
         micSourcePreference: String = "car",
         scalingMode: String = "letterbox",
         directTransport: String = "hotspot",
+        wppInterfaceName: String = AppPreferences.DEFAULT_WPP_AP_INTERFACE,
         hotspotSsid: String = "",
         hotspotPassword: String = "",
         videoAutoNegotiate: Boolean = true,
@@ -411,17 +1196,86 @@ class SessionManager(
         safeAreaBottom: Int = 0,
         safeAreaLeft: Int = 0,
         safeAreaRight: Int = 0,
-        callAudioViaCar: Boolean = false,
+        gpsForwarding: Boolean = true,
+        galVersion: String = AppPreferences.DEFAULT_GAL_VERSION,
+        wppRearmSource: String? = null,
+        seedIdrThresholds: SeedIdrThresholds = SeedIdrThresholds(),
+        admissionCheck: () -> Boolean = { true },
     ) {
+        val requestGeneration = lifecycleGeneration
+        val transportStartGeneration = currentTransportStartGeneration()
+        startMutex.lock()
+        try {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+        if (!admissionCheck() || externalUsbTransport && directTransport != AppPreferences.DIRECT_TRANSPORT_USB) return@withContext
+        if (com.openautolink.app.carplay.CarPlayOwnership.process.blocksAndroidAuto) {
+            OalLog.i(TAG, "AA start declined — explicit CarPlay owner reserved")
+            return@withContext
+        }
+        if (requestGeneration != lifecycleGeneration) {
+            OalLog.i(TAG, "Start request rejected — lifecycle stop completed while waiting")
+            return@withContext
+        }
+        val initialWppRejection = currentWppRearmRejection(wppRearmSource, stage = "initial")
+        if (initialWppRejection != null) {
+            OalLog.i(TAG, "WPP rearm rejected: source=$wppRearmSource " +
+                "reason=$initialWppRejection")
+            return@withContext
+        }
+        // Everything below mutates lifecycle-owned components. Any failure must
+        // roll the whole replacement back before releasing the lifecycle mutex.
+        try {
         // Cache for later reconnects that don't know the resolved IP (e.g.
         // Settings "Save & Reconnect" in Car Hotspot mode).
         if (!manualIpAddress.isNullOrBlank()) _lastManualIpAddress = manualIpAddress
+        gpsForwardingEnabled = gpsForwarding
         micSource = micSourcePreference
-        observeJob?.cancel()
+        observeJob?.cancelAndJoin()
 
         // Create video decoder
         _videoDecoder?.release()
-        _videoDecoder = MediaCodecDecoder(codecPreference, scalingMode)
+        // Remember these so a decoder can be rebuilt if a later transport restart
+        // needs one without re-running this setup.
+        lastCodecPreference = codecPreference
+        lastScalingMode = scalingMode
+        lastSeedIdrThresholds = seedIdrThresholds
+        // Remembered for the same reason: an audio player rebuilt on a transport
+        // restart must keep the user's volume offsets.
+        lastVolumeOffsetMedia = volumeOffsetMedia
+        lastVolumeOffsetNavigation = volumeOffsetNavigation
+        lastVolumeOffsetAssistant = volumeOffsetAssistant
+        _videoDecoder = createVideoDecoder(
+            codecPreference,
+            scalingMode,
+            seedIdrThresholds = seedIdrThresholds,
+        )
+        // Re-attach the surface the UI last reported, if there is one.
+        //
+        // Holding it here rather than only in the ViewModel removes the ordering
+        // problem entirely: the decoder is created in this singleton, the
+        // surface belongs to an activity-scoped ViewModel, and the two lifecycles
+        // do not line up. After an ignition cycle the surface was recreated a
+        // minute before the decoder and nothing joined them, so video ran into a
+        // decoder with nothing to render to.
+        lastKnownSurface?.let { (surface, w, h) ->
+            if (surface.isValid) {
+                OalLog.i(TAG, "Re-attaching the last known surface to the new decoder")
+                _videoDecoder?.attach(surface, w, h)
+            } else {
+                OalLog.i(TAG, "Last known surface is no longer valid — waiting for a new one")
+                lastKnownSurface = null
+            }
+        }
+        // Hand the new decoder whatever surface already exists.
+        //
+        // The surface can be ready long before the session: after an ignition
+        // cycle it was recreated 42s ahead of the decoder, so
+        // `videoDecoder?.attach(...)` in onSurfaceAvailable was a silent no-op on
+        // a null decoder, and the state-change collector that normally attaches
+        // saw no transition. Video then streamed at 41fps into a decoder that had
+        // no surface and was never configured — a black screen with a perfectly
+        // healthy stream behind it.
+        onDecoderCreated?.invoke()
 
         // Create audio player
         _audioPlayer?.release()
@@ -442,6 +1296,15 @@ class SessionManager(
             }
         }
 
+        // Start HFP RFCOMM presence advertiser (no-op call audio path, just a
+        // discovery hint for the phone). Recreated per-start so it survives
+        // BT adapter cycles across sleep/wake.
+        _hfpPresence?.stop()
+        _hfpPresence = context?.let { ctx ->
+            com.openautolink.app.transport.bluetooth.HfpPresenceServer(ctx, scope)
+                .also { it.start() }
+        }
+
         // Create GNSS forwarder (NMEA not used in direct mode -- LocationListener used instead)
         _gnssForwarder?.stop()
         _directLocationListener = null
@@ -449,84 +1312,13 @@ class SessionManager(
             GnssForwarderImpl(ctx) { _ -> /* NMEA not used in direct mode */ }
         }
 
-        // Create vehicle data forwarder -- sends via AasdkSession
-        _vehicleDataForwarder?.stop()
+        // Borrow the process-owned VHAL source; never recreate its subscriptions.
         // Reset edge-trigger memory so the first tick of the new session
         // unconditionally publishes nightMode / parking / driving / gear to
         // the phone — the phone has no prior state from us.
-        lastSentNightMode = null
-        lastSentParkingBrake = null
-        lastSentDriving = null
-        lastSentGearRaw = null
-        _vehicleDataForwarder = context?.let { ctx ->
-            VehicleDataForwarderImpl(
-                ctx,
-                sendMessage = { vd ->
-                    val session = aasdkSession ?: return@VehicleDataForwarderImpl
-                    vd.speedKmh?.let { session.sendSpeed((it / 3.6f * 1000).toInt()) }
-                    // Edge-trigger the low-cadence properties so each
-                    // transition fires the phone exactly once. Spamming
-                    // nightMode 10×/s while it's steady-state may have
-                    // contributed to issue #6 (day/night theme transition →
-                    // black video). Same defense for the others — cheap and
-                    // strictly correct.
-                    vd.gearRaw?.let {
-                        if (lastSentGearRaw != it) { lastSentGearRaw = it; session.sendGear(it) }
-                    }
-                    vd.parkingBrake?.let {
-                        if (lastSentParkingBrake != it) { lastSentParkingBrake = it; session.sendParkingBrake(it) }
-                    }
-                    vd.nightMode?.let {
-                        if (lastSentNightMode != it) { lastSentNightMode = it; session.sendNightMode(it) }
-                    }
-                    vd.driving?.let {
-                        if (lastSentDriving != it) { lastSentDriving = it; session.sendDrivingStatus(it) }
-                    }
-                    if (vd.fuelLevelPct != null || vd.rangeKm != null) {
-                        session.sendFuel(
-                            vd.fuelLevelPct ?: 0,
-                            ((vd.rangeKm ?: 0f) * 1000).toInt(),
-                            vd.lowFuel ?: false
-                        )
-                    }
-                    vd.rpmE3?.let { session.sendRpm(it) }
-                    if (vd.evBatteryLevelWh != null || vd.evBatteryCapacityWh != null) {
-                        val batteryWh = vd.evBatteryLevelWh?.toInt() ?: 0
-                        val capacityWh = vd.evBatteryCapacityWh?.toInt() ?: 0
-                        val rangeM = ((vd.rangeKm ?: 0f) * 1000).toInt()
-                        val chargeW = vd.evChargeRateW?.toInt() ?: 0
-                        val now = SystemClock.elapsedRealtime()
-                        // Feed the learned-rate estimator before VEM send so
-                        // the override (if learned mode is selected) reflects
-                        // the latest tick.
-                        evLearnedEstimator?.onVehicleTick(vd, now)
-                        // Refresh the EPA / curated profile match. Cheap —
-                        // early-outs when carMake/Model/Year haven't changed.
-                        refreshEvProfileLookup(vd)
-                        // Suppress identical / near-identical emits — log only
-                        // when a value moved meaningfully or [VEM_LOG_MIN_GAP_MS]
-                        // elapsed. First emit always logs.
-                        val movedBattery = kotlin.math.abs(batteryWh - lastVemBatteryWh) >= 100
-                        val movedRange = kotlin.math.abs(rangeM - lastVemRangeM) >= 500
-                        val movedCharge = kotlin.math.abs(chargeW - lastVemChargeW) >= 100
-                        val firstEmit = lastVemLogMs == 0L
-                        val staleEnough = (now - lastVemLogMs) >= VEM_LOG_MIN_GAP_MS
-                        if (firstEmit || movedBattery || movedRange || movedCharge || staleEnough) {
-                            DiagnosticLog.i(
-                                "vem",
-                                "sendEnergyModel: level=${batteryWh}Wh cap=${capacityWh}Wh range=${rangeM}m charge=${chargeW}W${evTuningSummary(batteryWh, rangeM)}",
-                            )
-                            lastVemLogMs = now
-                            lastVemBatteryWh = batteryWh
-                            lastVemRangeM = rangeM
-                            lastVemChargeW = chargeW
-                        }
-                        sendEnergyModelWithTuning(session, batteryWh, capacityWh, rangeM, chargeW)
-                    }
-                },
-                onIgnitionOn = { /* aasdk mode doesn't need ignition-based reconnect */ }
-            )
-        }
+        resetLatchedVehicleSensorState("start_session")
+        observeAlwaysInPark()
+        ensureVehicleDataForwarder()
 
         // Create IMU forwarder -- sends via AasdkSession
         _imuForwarder?.stop()
@@ -545,44 +1337,66 @@ class SessionManager(
             }
         }
 
-        // Create media session for AAOS system UI integration.
-        // Only construct once per SessionManager lifetime: recreating the
-        // MediaSession invalidates the cluster widget's MediaController
-        // binding (GM cluster doesn't rebind cleanly), which is why the
-        // user previously saw stale album art after a Save & Reconnect or
-        // post-wake reconnect cycle. The session lives until SessionManager
-        // is fully torn down in stop().
-        if (_mediaSessionManager == null) {
-            _mediaSessionManager = context?.let { OalMediaSessionManager(it) }
-            _mediaSessionManager?.initialize()
-            _mediaSessionManager?.getSessionToken()?.let { token ->
+        // Bind to the process-wide MediaSession (created in OalApplication).
+        // We never create or release it here — the GM cluster's MediaController
+        // binds to the token published once at process start, and recreating
+        // the session would orphan that binding (the "music cluster frozen
+        // after switching phones" bug). getInstance() is idempotent; the
+        // initialize()/token-publish below are defensive no-ops that also cover
+        // the rare path where a session starts before OalApplication finished.
+        _mediaSessionManager = context?.let { OalMediaSessionManager.getInstance(it) }
+        _mediaSessionManager?.let { media ->
+            media.initialize()
+            media.getSessionToken()?.let { token ->
                 OalMediaBrowserService.updateSessionToken(token)
             }
-        } else {
-            // Replay the most-recent metadata + playback state in case the
-            // cluster widget needs nudging after a reconnect. Cheap; setMetadata
-            // is a binder call but the data is identical to what's already set
-            // so the cluster either updates from this or no-ops.
+            // Replay the most-recent metadata + playback state so the cluster
+            // tile reflects the current (or freshly reconnected/switched) phone
+            // rather than the idle placeholder or a previous phone's track.
             lastMediaMetadata?.let { m ->
-                _mediaSessionManager?.updateMetadata(
+                media.updateMetadata(
                     title = m.title, artist = m.artist, album = m.album,
                     durationMs = m.durationMs, albumArtBase64 = m.albumArtBase64,
                 )
             }
             lastMediaPlaybackState?.let { p ->
-                _mediaSessionManager?.updatePlaybackState(p.playing, p.positionMs)
+                media.updatePlaybackState(p.playing, p.positionMs)
             }
         }
+        installGmMediaControls()
 
-        // Enable cluster service — always enable so Templates Host can discover it.
-        // On non-AAOS devices Templates Host won't exist so the service simply won't bind.
+        // Cluster service is gated by user preference (default ON). When disabled,
+        // the CarAppService component is disabled so Templates Host won't bind it.
         _clusterManager?.release()
-        _clusterManager = context?.let { com.openautolink.app.cluster.ClusterManager(it) }
-        _clusterManager?.setClusterEnabled(true)
-        // Proactively launch cluster binding — Templates Host on GM doesn't auto-discover
-        // the service via intent filter; it requires CarAppActivity to be launched first.
-        _clusterManager?.launchClusterBinding()
-        OalLog.i(TAG, "Cluster manager initialized and binding launched")
+        _clusterManager = null
+        val clusterEnabled = context?.let { ctx ->
+            try {
+                kotlinx.coroutines.runBlocking {
+                    AppPreferences.getInstance(ctx).clusterNavigation.first()
+                }
+            } catch (e: Exception) {
+                OalLog.w(TAG, "Failed to read clusterNavigation pref: ${e.message}")
+                AppPreferences.DEFAULT_CLUSTER_NAVIGATION
+            }
+        } ?: false
+        if (clusterEnabled) {
+            _clusterManager = context?.let { com.openautolink.app.cluster.ClusterManager(it) }
+            _clusterManager?.setClusterEnabled(true)
+            // Proactively launch cluster binding — Templates Host on GM doesn't auto-discover
+            // the service via intent filter; it requires CarAppActivity to be launched first.
+            _clusterManager?.launchClusterBinding()
+            OalLog.i(TAG, "Cluster manager initialized and binding launched")
+        } else {
+            // Disable the component so Templates Host won't try to bind it on next boot.
+            context?.let { ctx ->
+                try {
+                    com.openautolink.app.cluster.ClusterManager(ctx).setClusterEnabled(false)
+                } catch (e: Exception) {
+                    OalLog.w(TAG, "Failed to disable cluster component: ${e.message}")
+                }
+            }
+            OalLog.i(TAG, "Cluster service disabled by user preference")
+        }
 
         // Create diagnostics (local-only)
         _telemetryCollector?.stop()
@@ -593,7 +1407,8 @@ class SessionManager(
         _telemetryCollector?.audioPlayer = _audioPlayer
         _telemetryCollector?.start()
 
-        observeJob = scope.launch {
+        val startupOutcome = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val newObserveJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             // Watch for decoder errors
             decoderWatchJob?.cancel()
             decoderWatchJob = launch { watchDecoderState() }
@@ -602,29 +1417,87 @@ class SessionManager(
             keyframeWatchJob?.cancel()
             keyframeWatchJob = launch { watchKeyframeNeeds() }
 
+            // Watch for video-arrival stall (frames stop coming entirely)
+            videoStallWatchJob?.cancel()
+            // IO, not Main. This watchdog calls into the native session
+            // (requestKeyframe -> nativeRequestKeyframe), and SessionManager's
+            // scope is Dispatchers.Main. Measured 2026-08-11 09:13:44: the
+            // watchdog escalated to forceReconnect, which began tearing the
+            // native session down on IO, and the main thread's next native call
+            // blocked behind that teardown for 16.4 seconds — ANR, tombstone,
+            // app restart. Nothing on the main thread should enter JNI.
+            videoStallWatchJob = launch(kotlinx.coroutines.Dispatchers.IO) { watchVideoStall() }
+
             // Watch call state for mic purpose routing
             callStateJob?.cancel()
             callStateJob = launch { watchCallState() }
 
-            // Start direct mode session
-            startSession(directTransport, hotspotSsid, hotspotPassword,
-                videoAutoNegotiate, codecPreference, aaResolution, aaDpi, aaAutoDpi,
-                aaWidthMargin, aaHeightMargin, aaPixelAspect, aaTargetLayoutWidthDp,
-                aaViewingDistanceMm, aaDecoderAdditionalDepth, aaAutoMargins,
-                videoFps,
-                driveSide, hideClock, hideSignal, hideBattery, scalingMode,
-                manualIpAddress,
-                safeAreaTop, safeAreaBottom, safeAreaLeft, safeAreaRight)
+            // Start direct mode session. Re-run WPP admission on this exact
+            // serialized coroutine immediately before the destructive owner
+            // transition; the caller may have suspended while reading settings
+            // or waiting for its render rectangle.
+            try {
+                // Register before final admission so the same rollback block
+                // owns both registration and unregistration.
+                registerScreenReceiver()
+                if (isDebuggableBuild()) registerDebugReceiver()
+                if (!admissionCheck()) {
+                    stopWhileLifecycleLocked(cancelObserveJob = false)
+                    startupOutcome.complete(Unit)
+                    return@launch
+                }
+                val finalWppRejection = currentWppRearmRejection(wppRearmSource, stage = "final")
+            if (finalWppRejection != null) {
+                OalLog.i(TAG, "WPP rearm rejected: source=$wppRearmSource " +
+                    "reason=$finalWppRejection")
+                stopWhileLifecycleLocked(cancelObserveJob = false)
+                startupOutcome.complete(Unit)
+                return@launch
+            }
+                startSession(directTransport, wppInterfaceName, hotspotSsid, hotspotPassword,
+                    videoAutoNegotiate, codecPreference, aaResolution, aaDpi, aaAutoDpi,
+                    aaWidthMargin, aaHeightMargin, aaPixelAspect, aaTargetLayoutWidthDp,
+                    aaViewingDistanceMm, aaDecoderAdditionalDepth, aaAutoMargins,
+                    videoFps,
+                    driveSide, hideClock, hideSignal, hideBattery, scalingMode,
+                    manualIpAddress,
+                    safeAreaTop, safeAreaBottom, safeAreaLeft, safeAreaRight,
+                    gpsForwarding, galVersion, wppRearmSource, transportStartGeneration)
+                startupOutcome.complete(Unit)
+            } catch (e: Exception) {
+                wppRearmSource?.let { source ->
+                    OalLog.e(TAG, "WPP rearm outcome: source=$source " +
+                        "ownerInstalled=false error=${e.message}")
+                }
+                startupOutcome.completeExceptionally(e)
+            }
         }
+        newObserveJob.invokeOnCompletion { cause ->
+            if (!startupOutcome.isCompleted) {
+                startupOutcome.completeExceptionally(
+                    cause ?: IllegalStateException("session start ended before reporting outcome"),
+                )
+            }
+        }
+        observeJob = newObserveJob
+        newObserveJob.start()
 
-        // Listen for system sleep so we can gracefully tear down before the
-        // socket goes stale. Wake is handled in MainActivity.onResume().
-        registerScreenReceiver()
-        registerDebugReceiver()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            startupOutcome.await()
+        }
+        } catch (e: Exception) {
+            rollbackLifecycleFailure("start", e)
+            throw e
+        }
+        }
+        } finally {
+            startMutex.unlock()
+        }
     }
 
-    private fun startSession(
-        directTransport: String, hotspotSsid: String, hotspotPassword: String,
+    private suspend fun startSession(
+        directTransport: String, wppInterfaceName: String,
+        hotspotSsid: String, hotspotPassword: String,
         videoAutoNegotiate: Boolean = true, codec: String = "h264",
         aaResolution: String = "1080p", aaDpi: Int = 160, aaAutoDpi: Boolean = true,
         aaWidthMargin: Int = 0, aaHeightMargin: Int = 0, aaPixelAspect: Int = -1,
@@ -637,11 +1510,27 @@ class SessionManager(
         scalingMode: String = "letterbox",
         manualIpAddress: String? = null,
         safeAreaTop: Int = 0, safeAreaBottom: Int = 0, safeAreaLeft: Int = 0, safeAreaRight: Int = 0,
-        callAudioViaCar: Boolean = false,
+        gpsForwarding: Boolean = true,
+        galVersion: String = AppPreferences.DEFAULT_GAL_VERSION,
+        wppRearmSource: String? = null,
+        transportStartGeneration: Long,
     ) {
         aasdkSession?.stop()
         _transportMode.value = directTransport
-        val ctx = context ?: return
+        val ctx = context
+        if (ctx == null) {
+            wppRearmSource?.let { source ->
+                OalLog.e(TAG, "WPP rearm outcome: source=$source " +
+                    "ownerInstalled=false error=context-missing")
+            }
+            return
+        }
+        // Discovery policy belongs to this immutable session settings snapshot,
+        // not to live DataStore edits made while an older session is still active.
+        com.openautolink.app.transport.PhoneDiscovery.getInstance(ctx)
+            .setInterfaceConstraint(
+                wppInterfaceName.takeIf { directTransport == AppPreferences.DIRECT_TRANSPORT_WPP },
+            )
 
         // Map resolution string to pixel dimensions. Strings are the AA
         // VideoCodecResolutionType enum values; portrait variants use the
@@ -694,6 +1583,24 @@ class SessionManager(
             } catch (_: Exception) {}
         }
         OalLog.i(TAG, "BT MAC for SDR: ${if (btMac.isNotEmpty()) btMac else "(none)"}")
+
+        // One-line capability probe for picture-in-picture.
+        //
+        // PiP would be a better answer to "I switched apps and came back" than
+        // any reconnect logic: the session would never be torn down at all. But
+        // it is an OPTIONAL platform feature and automotive builds have
+        // historically not shipped it. Rather than infer it from the Android
+        // version, ask this head unit and record the answer in the log we already
+        // collect, so the decision is made on evidence from the actual vehicle.
+        runCatching {
+            val pm = context?.packageManager ?: return@runCatching
+            val pip = pm.hasSystemFeature(
+                android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)
+            val freeform = pm.hasSystemFeature(
+                android.content.pm.PackageManager.FEATURE_FREEFORM_WINDOW_MANAGEMENT)
+            OalLog.i(TAG, "Windowing support: pictureInPicture=$pip " +
+                    "freeform=$freeform sdk=${android.os.Build.VERSION.SDK_INT}")
+        }.onFailure { OalLog.w(TAG, "Windowing probe failed: ${it.message}") }
 
         // Vehicle identity from VHAL.
         val vd = _vehicleDataForwarder?.latestVehicleData?.value
@@ -757,6 +1664,16 @@ class SessionManager(
             val rrH = renderRectHPx
             val pDpi = if (panelDensityDpi > 0) panelDensityDpi else
                 ctx.resources.displayMetrics.densityDpi
+            // Auto negotiation advertises several codec widths. A single DPI
+            // for all of them changes AA's logical width when Gearhead picks a
+            // different tier (for example 1440p -> 4K). Preserve the measured
+            // panel layout width and let native service discovery derive one
+            // density per advertised tier.
+            val autoLayoutWidthDp = when {
+                aaTargetLayoutWidthDp > 0 -> aaTargetLayoutWidthDp
+                videoAutoNegotiate -> AutoDpiPolicy.layoutWidthDp(rrW, pDpi)
+                else -> 0
+            }
             // Use the inner rect at the picked codec tier so margins are
             // accounted for. Same formula as MarginAutoCalc / C++ side.
             val (autoWm, autoHm) = if (rrW > 0 && rrH > 0) {
@@ -771,9 +1688,27 @@ class SessionManager(
                 if (fWidth > 0f) (pDpi / fWidth).toInt().coerceAtLeast(96) else aaDpi
             } else aaDpi
             effectiveDpi = auto
-            computedTargetLayoutWidthDp = aaTargetLayoutWidthDp
-            OalLog.i(TAG, "Auto-DPI: renderRect=${rrW}x${rrH} panelDpi=$pDpi " +
-                    "innerW=$innerW → DPI $effectiveDpi (user manual=$aaDpi ignored)")
+            computedTargetLayoutWidthDp = if (videoAutoNegotiate && autoLayoutWidthDp > 0) {
+                autoLayoutWidthDp
+            } else {
+                aaTargetLayoutWidthDp
+            }
+            if (rrW <= 0) {
+                // Say so, loudly. Auto-DPI is on but the renderer has not
+                // measured yet, so this silently shipped the MANUAL value to the
+                // phone and the whole UI came up at the wrong scale. Measured
+                // 2026-08-11: the first two sessions after launch sent dpi=175,
+                // every later one sent the correct auto value of 131 — and the
+                // only difference was whether Compose had run by then.
+                OalLog.w(TAG, "Auto-DPI requested but the render rect is not " +
+                        "measured yet — falling back to manual $aaDpi. Will " +
+                        "re-apply once the renderer reports.")
+            } else {
+                OalLog.i(TAG, "Auto-DPI: renderRect=${rrW}x${rrH} panelDpi=$pDpi " +
+                        "innerW=$innerW → baseDpi=$effectiveDpi " +
+                        "perTierLayoutDp=$computedTargetLayoutWidthDp " +
+                        "(user manual=$aaDpi ignored)")
+            }
         } else {
             // Manual: user picked the DPI; honour exactly.
             effectiveDpi = aaDpi
@@ -811,9 +1746,33 @@ class SessionManager(
             0 to 0
         }
         OalLog.i(TAG, "Panel dims: ${panelW}x${panelH} (mode=$lastDisplayMode)")
+        val (protocolTouchW, protocolTouchH) = AutoVideoTouchPolicy.resolve(
+            autoNegotiate = videoAutoNegotiate,
+            codec = codec,
+            panelWidth = panelW,
+            panelHeight = panelH,
+            selectedWidth = resW,
+            selectedHeight = resH,
+        )
+        OalLog.i(
+            TAG,
+            "Protocol touchscreen: ${protocolTouchW}x${protocolTouchH} " +
+                "autoNeg=$videoAutoNegotiate selected=${resW}x${resH}",
+        )
 
         val session = AasdkSession(scope, ctx)
+        val streamMuted = runCatching {
+            audioManager?.isStreamMute(AudioManager.STREAM_MUSIC) ?: false
+        }.getOrDefault(false)
+        session.primeHeadUnitMuted(
+            GmMediaControlPolicy.effectiveMuted(
+                masterMuted = lastKnownMasterMuted,
+                streamMuted = streamMuted,
+            ),
+        )
         session.transportMode = directTransport
+        session.externalUsbTransport = externalUsbTransport && directTransport == AppPreferences.DIRECT_TRANSPORT_USB
+        session.wppInterfaceName = wppInterfaceName
         // Effective AA content_insets:
         //  - In `system_ui_visible` mode, the SurfaceView is already inside
         //    the chrome-free area (Compose padding handles it), so AA's
@@ -849,8 +1808,10 @@ class SessionManager(
             hideClock = hideClock,
             hideSignal = hideSignal,
             hideBattery = hideBattery,
+            gpsForwarding = gpsForwarding,
             autoNegotiate = videoAutoNegotiate,
             videoCodec = codec,
+            galVersion = galVersion,
             // realDensity removed — interferes with pixel_aspect_ratio_e4 on some AA versions
             safeAreaTop = effSafeTop,
             safeAreaBottom = effSafeBottom,
@@ -864,13 +1825,40 @@ class SessionManager(
             panelWidth = panelW,
             panelHeight = panelH,
             autoMargins = aaAutoMargins,
-            enableTelephonyAudio = callAudioViaCar,
         )
-        _touchWidth.value = resW
-        _touchHeight.value = resH
+        _touchWidth.value = protocolTouchW
+        _touchHeight.value = protocolTouchH
         _effectiveDpi.value = effectiveDpi
 
-        aasdkSession = session
+        adoptSessionOwnership(session)
+        // Same surface guarantee for transport restarts, which reuse the decoder
+        // and so never trigger onDecoderCreated.
+        // A transport restart can begin a native session without re-running the
+        // full setup, so make sure a decoder exists rather than assuming one does.
+        // Surface slow wireless startup phases on the projection screen.
+        com.openautolink.app.transport.bluetooth.AaWirelessBtControl.onStatus = { msg ->
+            if (_sessionState.value != SessionState.STREAMING) {
+                _statusMessage.value = msg
+            }
+        }
+        session.onNativeSessionStarting = {
+            prepareNativeSessionStart(session)
+        }
+        com.openautolink.app.transport.bluetooth.AaWirelessBtControl.sessionIsStreaming = {
+            sessionState.value == SessionState.STREAMING
+        }
+
+        // Let the Bluetooth handshake dial the companion the instant it selects
+        // the loopback endpoint. Waiting until session start is too early — the
+        // companion's address is not known yet — and any later is too late, since
+        // Android Auto connects to the proxy within about two seconds of the
+        // handshake completing.
+        com.openautolink.app.transport.bluetooth.AaWirelessBtControl.onCompanionSelected =
+            { ip -> if (ip.isNotBlank()) session.dialCompanion(ip) }
+        // Answer the phone's SensorStartRequest with current vehicle state.
+        // Without this, a parked car never sends driving status and the phone
+        // stays FULLY_RESTRICTED (no Maps keyboard). Issue #61.
+        session.onSensorSubscribedListener = { type -> onPhoneSubscribedSensor(type) }
         // Reset the mirrored reconnect counter at session boundary. The
         // per-session collector below will republish updates as they fire.
         _reconnectAttempt.value = 0
@@ -878,79 +1866,45 @@ class SessionManager(
         // Observe session state
         scope.launch {
             session.connectionState.collect { connState ->
-                val newState = connState.toSessionState()
-                _sessionState.value = newState
+                val reportedState = connState.toSessionState()
                 val attempt = _reconnectAttempt.value
-                _statusMessage.value = when (newState) {
-                    SessionState.IDLE ->
-                        if (attempt > 0) "Reconnecting (attempt $attempt)…"
-                        else when (directTransport) {
-                            "usb" -> "USB: ${UsbConnectionManager.status.value}"
-                            else -> "Searching for phone…"
+                val isCurrent = synchronized(sessionStateLock) {
+                    if (aasdkSession !== session) {
+                        false
+                    } else {
+                        val currentState = _sessionState.value
+                        val startStreamingServices = shouldStartStreamingServices(
+                            currentState,
+                            reportedState,
+                        )
+                        reconcileTransportSessionState(currentState, reportedState).also {
+                            _sessionState.value = it
+                            com.openautolink.app.diagnostics.EvContributionService.onProjectionStateChanged(it)
+                            _statusMessage.value = when (it) {
+                                SessionState.IDLE ->
+                                    if (attempt > 0) "Reconnecting (attempt $attempt)…"
+                                    else when (directTransport) {
+                                        "usb" -> "USB: ${UsbConnectionManager.status.value}"
+                                        else -> "Searching for phone…"
+                                    }
+                                SessionState.CONNECTING ->
+                                    if (attempt > 0) "Reconnecting (attempt $attempt)…"
+                                    else "Phone connecting..."
+                                SessionState.CONNECTED -> "Handshake..."
+                                SessionState.STREAMING -> "Streaming"
+                                SessionState.ERROR ->
+                                    if (attempt > 0) "Reconnecting (attempt $attempt)…"
+                                    else "Error"
+                            }
                         }
-                    SessionState.CONNECTING ->
-                        if (attempt > 0) "Reconnecting (attempt $attempt)…"
-                        else "Phone connecting..."
-                    SessionState.CONNECTED -> "Handshake..."
-                    SessionState.STREAMING -> "Streaming"
-                    SessionState.ERROR ->
-                        if (attempt > 0) "Reconnecting (attempt $attempt)…"
-                        else "Error"
-                }
-                if (newState == SessionState.STREAMING) {
-                    startLocationForwarding(session)
-                    _vehicleDataForwarder?.start()
-                    _imuForwarder?.start()
+                        if (startStreamingServices) startStreamingServicesLocked(session)
+                        true
+                    }
                 }
             }
         }
 
-        // Mirror per-session reconnect-attempt counter so observers (UI banner,
-        // 3-failure picker escalation) don't have to track AasdkSession identity.
-        scope.launch {
-            session.reconnectAttempt.collect { attempt ->
-                _reconnectAttempt.value = attempt
-                // Also refresh the status message so the banner updates when
-                // the attempt counter advances without an accompanying state
-                // change (the connection-state collector above only fires on
-                // state transitions).
-                if (attempt > 0 && _sessionState.value != SessionState.STREAMING) {
-                    _statusMessage.value = "Reconnecting (attempt $attempt)…"
-                }
-            }
-        }
-
-        // Observe control messages
-        scope.launch {
-            session.controlMessages.collect { message ->
-                lastActiveTimestamp = SystemClock.elapsedRealtime()
-                handleControlMessage(message)
-            }
-        }
-
-        // Collect video frames
-        scope.launch(videoDispatcher) {
-            session.videoFrames.collect { frame ->
-                _videoDecoder?.onFrame(frame)
-            }
-        }
-
-        // Update decoder when phone negotiates codec type
-        scope.launch {
-            session.negotiatedCodecType.collect { codecType ->
-                if (codecType > 0) {
-                    (_videoDecoder as? com.openautolink.app.video.MediaCodecDecoder)
-                        ?.setNegotiatedCodec(codecType)
-                }
-            }
-        }
-
-        // Collect audio frames
-        scope.launch(audioDispatcher) {
-            session.audioFrames.collect { frame ->
-                _audioPlayer?.onAudioFrame(frame)
-            }
-        }
+        bindSessionCollectors(session)
 
         // Observe USB status (only in usb mode)
         if (directTransport == "usb") {
@@ -963,13 +1917,85 @@ class SessionManager(
             }
         }
 
+        if (currentTransportStartGeneration() != transportStartGeneration) {
+            throw IllegalStateException("Session start interrupted before transport creation")
+        }
         session.start()
+        if (currentTransportStartGeneration() != transportStartGeneration) {
+            session.cancelPendingWppTransportStart("lifecycle interrupt")
+            throw IllegalStateException("Session start interrupted during transport creation")
+        }
+        if (directTransport == AppPreferences.DIRECT_TRANSPORT_WPP &&
+            !session.awaitWppTransportReady()
+        ) {
+            throw IllegalStateException(
+                "Selected WPP interface '$wppInterfaceName' did not bind; admission withheld",
+            )
+        }
+        // Publish SDP only after this exact protocol owner has installed all
+        // callbacks and bound its transport. This closes the cold-start and
+        // USB→WPP preference races without delaying native negotiation itself.
+        val ownerToken = installWirelessSessionAdmissionIfCurrent(
+            directTransport,
+            wppInterfaceName,
+            transportStartGeneration,
+        ) ?: throw IllegalStateException("Session start interrupted before admission")
+        wppRearmSource?.let { source ->
+            val ownerInstalled = AaWirelessBtControl.isCurrentSessionOwner(ownerToken)
+            val message = "WPP rearm outcome: source=$source " +
+                "ownerInstalled=$ownerInstalled"
+            if (ownerInstalled) OalLog.i(TAG, message) else OalLog.e(TAG, message)
+        }
+        com.openautolink.app.wake.PreWakeMonitor.reportSessionReady("admission-ready")
         OalLog.i(TAG, "aasdk JNI session started ($directTransport transport)")
+    }
+
+    private fun prepareNativeSessionStart(session: AasdkSession): Boolean {
+        val admitted = synchronized(sessionStateLock) {
+            if (retiringAasdkSession === session) {
+                false
+            } else {
+                if (aasdkSession !== session) {
+                    OalLog.i(TAG, "Re-adopting the session after a transport restart — " +
+                            "without this, touch input and sensor data are silently dropped")
+                }
+                adoptSessionOwnership(session)
+                true
+            }
+        }
+        if (!admitted) {
+            OalLog.i(TAG, "Rejecting native start while this session is retiring")
+            return false
+        }
+
+        // A replacement native generation must receive a fresh effective mute
+        // state after its control and input channels reach STREAMING.
+        synchronized(gmMediaControlLock) { lastDeliveredHuMuted = null }
+
+        ensureVideoDecoder()
+        ensureAudioPlayer()
+        session.beginEvTelemetryGeneration()
+        bindSessionCollectors(session)
+        OalLog.i(TAG, "Native session dependencies ready: " +
+                "decoder=${_videoDecoder != null} surface=${lastKnownSurface != null} " +
+                "audio=${_audioPlayer != null} session=current collectors=bound")
+        return true
+    }
+
+    /** Must be called while holding [sessionStateLock] for the exact current session. */
+    private fun startStreamingServicesLocked(session: AasdkSession) {
+        startLocationForwarding(session)
+        ensureVehicleDataForwarder()
+        _imuForwarder?.start()
     }
 
     @android.annotation.SuppressLint("MissingPermission")
     private fun startLocationForwarding(session: AasdkSession) {
         stopDirectLocationForwarding()
+        if (!gpsForwardingEnabled) {
+            OalLog.i(TAG, "GPS forwarding disabled by setting — phone will use its own location")
+            return
+        }
         val ctx = context ?: return
         val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager ?: return
         if (!lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)) {
@@ -1004,19 +2030,107 @@ class SessionManager(
         _directLocationListener = null
     }
 
-    fun stop() {
+    /**
+     * Tell the phone we are going away, then stop.
+     *
+     * Sends the Android Auto protocol ByeBye so the phone treats this as a clean,
+     * expected teardown instead of waiting out its ~9s ping timeout and then
+     * assuming it drove out of range. Use for EXPECTED disconnects — ignition
+     * off, user exit — never for error paths, where the link is already gone.
+     *
+     * The native call returns immediately and completes the transport teardown on
+     * its own worker once the ByeBye is acknowledged (or [timeoutMs] elapses), so
+     * we must NOT call [stop] synchronously here — that would close the socket out
+     * from under the frame we just queued and defeat the whole point. Instead we
+     * let the ByeBye settle, then run the Kotlin-side cleanup (decoders, audio,
+     * forwarders), which is safe to do after the native session has gone.
+     */
+    fun shutdownGracefully(reason: String, timeoutMs: Int = BYEBYE_TIMEOUT_MS) {
+        val dispatched = runCatching {
+            aasdkSession?.shutdownGracefully(reason, timeoutMs) ?: error("no active session")
+        }.onFailure {
+            OalLog.w(TAG, "ByeBye dispatch failed (${it.message}) — stopping immediately")
+        }.isSuccess
+
+        if (!dispatched) {
+            scope.launch { stop() }
+            return
+        }
+
+        scope.launch {
+            // Give the ByeBye its bounded window to flush and be acknowledged.
+            // The native watchdog uses the same budget, so by the time this
+            // returns the native session has already torn itself down.
+            delay(timeoutMs.toLong())
+            stop()
+        }
+    }
+
+    /**
+     * Dial a companion at [ip] on the live session, without restarting it.
+     *
+     * Used by the phone picker in WPP mode: the user tapping a phone must be able
+     * to recover a stuck session, and restarting would destroy the socket the
+     * phone is about to connect to.
+     */
+    fun dialCompanionNow(ip: String) {
+        val session = aasdkSession
+        if (session == null) {
+            OalLog.w(TAG, "No active session — cannot dial $ip")
+            return
+        }
+        session.dialCompanion(ip)
+    }
+
+    suspend fun stop() {
+        aasdkSession?.let { EvTelemetryRecorder.instance.gap(it.evTelemetryToken, "session_stop") }
+        interruptPendingTransportStart("stop")
+        startMutex.lock()
+        try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                lifecycleGeneration += 1L
+                stopWhileLifecycleLocked()
+            }
+        } finally {
+            startMutex.unlock()
+        }
+    }
+
+    private suspend fun stopWhileLifecycleLocked(cancelObserveJob: Boolean = true) {
+        detachProcessVehicleSession()
+        clearWirelessSessionAdmission()
+        // Let another phone claim the session. Without this the first phone to
+        // dial holds it until the app restarts, so a second phone in the car can
+        // never connect even after the first one leaves.
+        com.openautolink.app.transport.bluetooth.AaWirelessBtControl.releaseActivePhone()
+
         unregisterScreenReceiver()
         unregisterDebugReceiver()
-        observeJob?.cancel()
+        if (cancelObserveJob) observeJob?.cancelAndJoin()
         observeJob = null
-        decoderWatchJob?.cancel()
+        decoderWatchJob?.cancelAndJoin()
         decoderWatchJob = null
-        keyframeWatchJob?.cancel()
+        keyframeWatchJob?.cancelAndJoin()
         keyframeWatchJob = null
-        callStateJob?.cancel()
+        videoStallWatchJob?.cancelAndJoin()
+        videoStallWatchJob = null
+        callStateJob?.cancelAndJoin()
         callStateJob = null
-        aasdkSession?.stop()
-        aasdkSession = null
+        // Revoke ownership before cancelling collectors or stopping retained
+        // producers. A PhoneConnected callback already executing cannot be
+        // cancelled mid-body; the shared lock makes it either finish its starts
+        // before this teardown (which then stops them), or observe a stale owner
+        // and do nothing afterward.
+        val retiringSession = synchronized(sessionStateLock) {
+            val current = revokeSessionOwnershipLocked()
+            _sessionState.value = SessionState.IDLE
+            com.openautolink.app.diagnostics.EvContributionService.onProjectionStateChanged(SessionState.IDLE)
+            _statusMessage.value = "Disconnected"
+            current
+        }
+        sessionCollectors?.cancel()
+        sessionCollectors = null
+        stopRetiringSession(retiringSession)
         stopDirectLocationForwarding()
         _videoDecoder?.release()
         _videoDecoder = null
@@ -1024,16 +2138,23 @@ class SessionManager(
         _audioPlayer = null
         _micCaptureManager?.release()
         _micCaptureManager = null
+        _hfpPresence?.stop()
+        _hfpPresence = null
         _gnssForwarder?.stop()
         _gnssForwarder = null
-        _vehicleDataForwarder?.stop()
-        _vehicleDataForwarder = null
+        // The process VHAL owner remains subscribed across session teardown.
         _imuForwarder?.stop()
         _imuForwarder = null
+        forecastExpiryJob?.cancel()
+        forecastExpiryJob = null
+        _vehicleEnergyForecast.value = null
         _navigationDisplay.clear()
         ClusterNavigationState.clear()
-        _mediaSessionManager?.release()
-        _mediaSessionManager = null
+        // Do NOT release the MediaSession — it's the process-wide singleton and
+        // the GM cluster is bound to its token. Just reset the now-playing tile
+        // to idle so we don't keep showing the disconnected phone's track. The
+        // reference is left intact; the next start() reuses the same singleton.
+        _mediaSessionManager?.resetToIdle()
         lastMediaMetadata = null
         lastMediaPlaybackState = null
         _clusterManager?.release()
@@ -1042,8 +2163,6 @@ class SessionManager(
         _telemetryCollector = null
         DiagnosticLog.instance = null
         _remoteDiagnostics = null
-        _sessionState.value = SessionState.IDLE
-        _statusMessage.value = "Disconnected"
         _phoneBatteryLevel.value = null
         _phoneBatteryCritical.value = false
         _voiceSessionActive.value = false
@@ -1060,11 +2179,12 @@ class SessionManager(
      *
      * Falls back to full [start] if component islands haven't been initialized yet.
      */
-    fun reconnect(
+    suspend fun reconnect(
         codecPreference: String = "h264",
         micSourcePreference: String = "car",
         scalingMode: String = "letterbox",
         directTransport: String = "hotspot",
+        wppInterfaceName: String = AppPreferences.DEFAULT_WPP_AP_INTERFACE,
         hotspotSsid: String = "",
         hotspotPassword: String = "",
         videoAutoNegotiate: Boolean = true,
@@ -1091,7 +2211,9 @@ class SessionManager(
         safeAreaBottom: Int = 0,
         safeAreaLeft: Int = 0,
         safeAreaRight: Int = 0,
-        callAudioViaCar: Boolean = false,
+        gpsForwarding: Boolean = true,
+        galVersion: String = AppPreferences.DEFAULT_GAL_VERSION,
+        seedIdrThresholds: SeedIdrThresholds = SeedIdrThresholds(),
     ) {
         // "Save & Reconnect" from Settings doesn't know the resolved Car
         // Hotspot IP — fall back to the last value we successfully used so
@@ -1102,26 +2224,72 @@ class SessionManager(
 
         // If islands were never initialized, do a full start
         if (_audioPlayer == null) {
+            interruptPendingTransportStart("reconnect")
             start(
                 codecPreference, micSourcePreference, scalingMode, directTransport,
-                hotspotSsid, hotspotPassword, videoAutoNegotiate, aaResolution,
+                wppInterfaceName, hotspotSsid, hotspotPassword, videoAutoNegotiate, aaResolution,
                 aaDpi, aaAutoDpi, aaWidthMargin, aaHeightMargin, aaPixelAspect, aaTargetLayoutWidthDp,
                 aaViewingDistanceMm, aaDecoderAdditionalDepth, aaAutoMargins, videoFps,
                 driveSide, hideClock, hideSignal, hideBattery,
                 volumeOffsetMedia, volumeOffsetNavigation, volumeOffsetAssistant,
                 effectiveManualIp, safeAreaTop, safeAreaBottom, safeAreaLeft, safeAreaRight,
-                callAudioViaCar,
+                gpsForwarding, galVersion,
+                seedIdrThresholds = seedIdrThresholds,
             )
             return
         }
 
         OalLog.i(TAG, "Reconnect requested")
         // Reentrancy guard: rapid Save&Reconnect taps used to fire 20+ in <30ms.
+        //
+        // Self-expiring: the `finally` that clears it can be skipped if the
+        // coroutine is cancelled, and a latched guard would make Save & Reconnect
+        // permanently dead — the same failure that took the advertiser out for
+        // eight hours on 2026-08-10.
+        if (reconnectInProgress &&
+            reconnectStartedAt != 0L &&
+            System.currentTimeMillis() - reconnectStartedAt > RECONNECT_MAX_MS
+        ) {
+            OalLog.w(TAG, "reconnect() has been 'in progress' for " +
+                    "${(System.currentTimeMillis() - reconnectStartedAt) / 1000}s — " +
+                    "assuming it died and allowing a new one")
+            reconnectInProgress = false
+        }
         if (reconnectInProgress) {
             OalLog.w(TAG, "reconnect() already in progress — ignoring duplicate call")
             return
         }
+        // Never restart while a Bluetooth handshake is in flight. In WPP mode the
+        // session owns the socket the phone is about to connect to, and a restart
+        // destroys it. Observed in-vehicle:
+        //     13:38:16.806  Phone dialled back on the AA Wireless UUID
+        //     13:38:16.956  Reconnect requested
+        //     13:38:16.959  WPP TCP server stopped
+        // 150ms after the phone dialled, the listener it was about to use was gone.
+        if (com.openautolink.app.transport.bluetooth.AaWirelessBtControl.handshakeInFlight) {
+            OalLog.w(TAG, "reconnect() deferred — a Bluetooth handshake is in flight and " +
+                    "restarting now would destroy the socket the phone is about to use")
+            return
+        }
+        interruptPendingTransportStart("reconnect")
+        val transportStartGeneration = currentTransportStartGeneration()
         reconnectInProgress = true
+        reconnectStartedAt = System.currentTimeMillis()
+        val requestGeneration = lifecycleGeneration
+        var lifecycleLockAcquired = false
+        try {
+            startMutex.lock()
+            lifecycleLockAcquired = true
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            if (requestGeneration != lifecycleGeneration) {
+                OalLog.i(TAG, "Reconnect request rejected — lifecycle stop completed while waiting")
+                return@withContext
+            }
+            if (com.openautolink.app.carplay.CarPlayOwnership.process.blocksAndroidAuto) {
+                OalLog.i(TAG, "AA reconnect declined — explicit CarPlay owner reserved")
+                return@withContext
+            }
+        gpsForwardingEnabled = gpsForwarding
         OalLog.i(TAG, "Reconnecting AA session with new settings (minimal restart)")
         micSource = micSourcePreference
 
@@ -1130,36 +2298,61 @@ class SessionManager(
         // 20+ "Keyframe re-request #2" lines came from this exact race).
         // Run on IO so we don't block the Main thread (causes ANR — we wait on
         // cancelAndJoin and then aasdkSession.stop() which JNI-joins the io_thread).
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             try {
+                // Say goodbye before tearing down, whenever a session exists.
+                //
+                // Without it the phone still believes the old session is live, so
+                // the car's next dial is refused, its session dies, and the
+                // Bluetooth advertiser re-handshakes — about 60 handshakes in 55
+                // seconds in one log, and the car never reconnected.
+                //
+                // Deliberately not gated on whether video is flowing: a session
+                // that exists at all is one the phone has state for.
+                if (aasdkSession != null && sessionState.value != SessionState.IDLE) {
+                    OalLog.i(TAG, "Reconnect — sending ByeBye so the phone tears down cleanly")
+                    runCatching {
+                        aasdkSession?.shutdownGracefully("reconnect", BYEBYE_TIMEOUT_MS)
+                    }
+                    // Give the ByeBye its window before we pull the transport out.
+                    kotlinx.coroutines.delay(BYEBYE_TIMEOUT_MS.toLong())
+                }
                 try {
                     observeJob?.cancelAndJoin()
                     decoderWatchJob?.cancelAndJoin()
                     keyframeWatchJob?.cancelAndJoin()
+                    videoStallWatchJob?.cancelAndJoin()
                     callStateJob?.cancelAndJoin()
                 } catch (_: Exception) {}
                 doReconnectAfterCancel(
                     codecPreference, micSourcePreference, scalingMode, directTransport,
-                    hotspotSsid, hotspotPassword, videoAutoNegotiate, aaResolution,
+                    wppInterfaceName, hotspotSsid, hotspotPassword, videoAutoNegotiate, aaResolution,
                     aaDpi, aaAutoDpi, aaWidthMargin, aaHeightMargin, aaPixelAspect, aaTargetLayoutWidthDp,
                     aaViewingDistanceMm, aaDecoderAdditionalDepth, aaAutoMargins,
                     videoFps, driveSide, hideClock, hideSignal, hideBattery,
                     volumeOffsetMedia, volumeOffsetNavigation, volumeOffsetAssistant,
                     effectiveManualIp, safeAreaTop, safeAreaBottom, safeAreaLeft, safeAreaRight,
-                    callAudioViaCar,
+                    gpsForwarding, galVersion, transportStartGeneration,
+                    seedIdrThresholds,
                 )
             } catch (e: Exception) {
                 OalLog.e(TAG, "reconnect() failed: ${e.message}")
-            } finally {
-                // Always clear the guard so a future reconnect attempt can run.
-                reconnectInProgress = false
+                rollbackLifecycleFailure("reconnect", e)
             }
+        }
+        }
+        } finally {
+            // Always clear the guard so a future reconnect attempt can run.
+            reconnectInProgress = false
+            reconnectStartedAt = 0L
+            if (lifecycleLockAcquired) startMutex.unlock()
         }
     }
 
-    private fun doReconnectAfterCancel(
+    private suspend fun doReconnectAfterCancel(
         codecPreference: String, micSourcePreference: String, scalingMode: String,
-        directTransport: String, hotspotSsid: String, hotspotPassword: String,
+        directTransport: String, wppInterfaceName: String,
+        hotspotSsid: String, hotspotPassword: String,
         videoAutoNegotiate: Boolean, aaResolution: String, aaDpi: Int,
         aaAutoDpi: Boolean,
         aaWidthMargin: Int, aaHeightMargin: Int, aaPixelAspect: Int,
@@ -1171,21 +2364,34 @@ class SessionManager(
         volumeOffsetMedia: Int, volumeOffsetNavigation: Int, volumeOffsetAssistant: Int,
         manualIpAddress: String?,
         safeAreaTop: Int, safeAreaBottom: Int, safeAreaLeft: Int, safeAreaRight: Int,
-        callAudioViaCar: Boolean,
+        gpsForwarding: Boolean,
+        galVersion: String,
+        transportStartGeneration: Long,
+        seedIdrThresholds: SeedIdrThresholds,
     ) {
         observeJob = null
         decoderWatchJob = null
         keyframeWatchJob = null
+        videoStallWatchJob = null
         callStateJob = null
 
-        // 2. Stop old AA session + location forwarding
-        aasdkSession?.stop()
-        aasdkSession = null
+        // 2. Stop old AA session + location forwarding. Revoke SDP first so
+        // the phone cannot enter through callbacks owned by the retiring session.
+        clearWirelessSessionAdmission()
+        val retiringSession = synchronized(sessionStateLock) {
+            revokeSessionOwnershipLocked()
+        }
+        stopRetiringSession(retiringSession)
         stopDirectLocationForwarding()
 
         // 3. Flush video decoder (codec/scaling may have changed)
         _videoDecoder?.release()
-        _videoDecoder = MediaCodecDecoder(codecPreference, scalingMode)
+        lastSeedIdrThresholds = seedIdrThresholds
+        _videoDecoder = createVideoDecoder(
+            codecPreference,
+            scalingMode,
+            seedIdrThresholds = seedIdrThresholds,
+        )
         _telemetryCollector?.videoDecoder = _videoDecoder
 
         // 4. Update audio volume offsets in-place (no release/recreate)
@@ -1195,8 +2401,8 @@ class SessionManager(
             coord.volumeOffsetAssistant = volumeOffsetAssistant
         }
 
-        // 5. Pause sensor forwarders — they'll restart when new session reaches STREAMING
-        _vehicleDataForwarder?.stop()
+        // 5. Break learner/session continuity without stopping process VHAL.
+        detachProcessVehicleSession()
         _imuForwarder?.stop()
 
         // 6. Clear stale navigation state
@@ -1210,21 +2416,32 @@ class SessionManager(
         _voiceSessionActive.value = false
         _phoneSignalStrength.value = null
 
-        // 8. Start new AA session with new SDR config
+        // 8. Start the replacement protocol session synchronously while the
+        // lifecycle mutex is held. Only after its exact owner is installed do
+        // we publish the long-lived watcher job.
+        startSession(directTransport, wppInterfaceName, hotspotSsid, hotspotPassword,
+            videoAutoNegotiate, codecPreference, aaResolution, aaDpi, aaAutoDpi,
+            aaWidthMargin, aaHeightMargin, aaPixelAspect, aaTargetLayoutWidthDp,
+            aaViewingDistanceMm, aaDecoderAdditionalDepth, aaAutoMargins,
+            videoFps,
+            driveSide, hideClock, hideSignal, hideBattery, scalingMode,
+            manualIpAddress,
+            safeAreaTop, safeAreaBottom, safeAreaLeft, safeAreaRight,
+            gpsForwarding, galVersion,
+            transportStartGeneration = transportStartGeneration)
+
         observeJob = scope.launch {
             decoderWatchJob = launch { watchDecoderState() }
             keyframeWatchJob = launch { watchKeyframeNeeds() }
+            // IO, not Main. This watchdog calls into the native session
+            // (requestKeyframe -> nativeRequestKeyframe), and SessionManager's
+            // scope is Dispatchers.Main. Measured 2026-08-11 09:13:44: the
+            // watchdog escalated to forceReconnect, which began tearing the
+            // native session down on IO, and the main thread's next native call
+            // blocked behind that teardown for 16.4 seconds — ANR, tombstone,
+            // app restart. Nothing on the main thread should enter JNI.
+            videoStallWatchJob = launch(kotlinx.coroutines.Dispatchers.IO) { watchVideoStall() }
             callStateJob = launch { watchCallState() }
-
-            startSession(directTransport, hotspotSsid, hotspotPassword,
-                videoAutoNegotiate, codecPreference, aaResolution, aaDpi, aaAutoDpi,
-                aaWidthMargin, aaHeightMargin, aaPixelAspect, aaTargetLayoutWidthDp,
-                aaViewingDistanceMm, aaDecoderAdditionalDepth, aaAutoMargins,
-                videoFps,
-                driveSide, hideClock, hideSignal, hideBattery, scalingMode,
-                manualIpAddress,
-                safeAreaTop, safeAreaBottom, safeAreaLeft, safeAreaRight,
-                callAudioViaCar)
         }
 
         // 9. Re-establish cluster binding — GM Templates Host may have killed
@@ -1272,10 +2489,15 @@ class SessionManager(
      * occasional duplicate event to the phone is harmless.
      */
     fun onUiNightModeChanged(night: Boolean) {
+        lastKnownUiNightMode = night
         val session = aasdkSession ?: return
         lastSentNightMode = night
         OalLog.i(TAG, "UI night mode → $night (forwarding to phone)")
-        session.sendNightMode(night)
+        // Off the caller's thread: MainActivity calls this directly from
+        // onCreate/onResume, so sendNightMode() — a blocking JNI call — ran on
+        // the UI thread. Two archived ANRs have a night-mode line immediately
+        // before the last main-thread entry.
+        scope.launch { session.sendNightMode(night) }
     }
 
     /**
@@ -1301,6 +2523,7 @@ class SessionManager(
         val gap = now - lastActiveTimestamp
         lastWakeHandledAtMs = now
         lastActiveTimestamp = now
+        isGoingIdle = false
 
         val gapStr = formatGap(gap)
         OalLog.i(TAG, "Wake: reason=$reason gap=$gapStr")
@@ -1315,13 +2538,35 @@ class SessionManager(
             OalMediaBrowserService.updateSessionToken(token)
         }
 
-        // Long gap means TCP socket is almost certainly dead. Force a clean
-        // reconnect rather than wait for the keepalive watchdog.
+        // A long gap USUALLY means the socket died while the head unit slept, so
+        // reconnecting beats waiting for the keepalive watchdog.
+        //
+        // But elapsed time alone cannot tell "the car was powered down" from "the
+        // user looked at another app for a minute" — backgrounding stops our
+        // Activity, not the socket, the companion, or the phone. Keying on the
+        // gap alone tore down a perfectly healthy session:
+        //
+        //     00:45:41.532  vflow frames=42 ~822kbps      <- streaming fine
+        //     00:44:48.901  Going idle: activity_pause    (user left, 53s)
+        //     00:45:42.027  Long wake gap (53s) — forcing clean reconnect
+        //
+        // Recent video frames are direct evidence the transport survived, so ask
+        // the data rather than the clock. If frames stopped, the gap reading was
+        // right and we reconnect as before.
+        val sinceFrame = SystemClock.elapsedRealtime() - lastVideoFrameArrivedMs
+        val transportLooksAlive = lastVideoFrameArrivedMs > 0 &&
+            sinceFrame < TRANSPORT_ALIVE_FRAME_WINDOW_MS
         if (gap > LONG_WAKE_FORCE_RECONNECT_MS &&
             _sessionState.value != SessionState.IDLE) {
-            OalLog.w(TAG, "Long wake gap ($gapStr) — forcing clean reconnect")
-            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                aasdkSession?.forceReconnect("wake gap $gapStr")
+            if (transportLooksAlive) {
+                OalLog.i(TAG, "Long wake gap ($gapStr) but video arrived " +
+                        "${sinceFrame}ms ago — transport is alive, keeping the session")
+            } else {
+                OalLog.w(TAG, "Long wake gap ($gapStr), no video for ${sinceFrame}ms " +
+                        "— forcing clean reconnect")
+                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    aasdkSession?.forceReconnect("wake gap $gapStr")
+                }
             }
         }
     }
@@ -1334,7 +2579,9 @@ class SessionManager(
      * during steady streaming).
      */
     fun markGoingIdle(reason: String) {
+        aasdkSession?.let { EvTelemetryRecorder.instance.gap(it.evTelemetryToken, "idle") }
         lastActiveTimestamp = SystemClock.elapsedRealtime()
+        isGoingIdle = true
         OalLog.i(TAG, "Going idle: $reason")
         DiagnosticLog.i("transport", "Going idle: $reason")
     }
@@ -1369,12 +2616,93 @@ class SessionManager(
         // sets that), so the AA session's own retry loop doesn't fire during
         // the sleep window. The wake side will reconnect via the
         // ProjectionViewModel wake collector.
-        aasdkSession?.stop()
-        aasdkSession = null
+        val retiringSession = synchronized(sessionStateLock) {
+            revokeSessionOwnershipLocked()
+        }
+        stopRetiringSession(retiringSession)
         scope.launch {
             kotlinx.coroutines.delay(durationMs)
             OalLog.i(TAG, "DEBUG: simulating car wake (after ${formatGap(durationMs)})")
             markWake("debug_wake_sim")
+        }
+    }
+
+    /**
+     * Reproduces a full ignition cycle without turning the car off.
+     *
+     * The existing sleep simulation only stops the session, which exercises none
+     * of the parts that actually break. A real cycle also tears down Bluetooth,
+     * loses the access point, and forces the advertiser to republish — and every
+     * failure in this area has been in that sequence, not in the session stop.
+     *
+     * So this runs the same steps ignition-off does, in the same order:
+     *   1. graceful shutdown (ByeBye to the phone)
+     *   2. reset for the next ignition: tell the companion, clear stale ports
+     *   3. stop the Bluetooth advertiser, as losing the radio would
+     *   4. wait, so the phone's state times out the way it does in a real park
+     *   5. bring the advertiser back, exactly as the ignition-ON path does
+     *
+     * Doing this in the driveway turns a one-per-drive experiment into a
+     * repeatable thirty-second test.
+     */
+    fun debugSimulateIgnitionCycle(offDurationMs: Long = 45_000) {
+        OalLog.i(TAG, "DEBUG: simulating an ignition cycle — off for ${formatGap(offDurationMs)}")
+        scope.launch {
+            runCatching {
+                OalLog.i(TAG, "DEBUG ignition sim: step 1 — graceful shutdown")
+                if (sessionState.value != SessionState.IDLE) {
+                    shutdownGracefully("debug_ignition_sim")
+                    kotlinx.coroutines.delay(BYEBYE_TIMEOUT_MS.toLong() + 200)
+                }
+
+                OalLog.i(TAG, "DEBUG ignition sim: step 2 — reset for next ignition")
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                    .resetForNextIgnition()
+
+                OalLog.i(TAG, "DEBUG ignition sim: step 3 — stopping the Bluetooth advertiser")
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl.stopAdvertising()
+
+                OalLog.i(TAG, "DEBUG ignition sim: step 4 — off for ${formatGap(offDurationMs)}")
+                markGoingIdle("debug_ignition_sim")
+                // Hold the session down for the whole window.
+                //
+                // markGoingIdle() alone is not enough: the app stays fully awake,
+                // so the ordinary reconnect logic fired 23s into the "off" period,
+                // dialled the companion and started a native session while the
+                // simulation still believed the car was off. markWake() then saw a
+                // 45s gap and force-reconnected, tearing down the session that had
+                // just come up. The simulation was breaking the thing it was
+                // supposed to be testing.
+                //
+                // A real ignition cycle does not have this problem because AAOS
+                // actually suspends the app.
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                    .simulatedIgnitionOff = true
+                stop()
+                kotlinx.coroutines.delay(offDurationMs)
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                    .simulatedIgnitionOff = false
+
+                OalLog.i(TAG, "DEBUG ignition sim: step 5 — ignition back on")
+                // Deliberately NOT markWake(): its long-gap handler force-
+                // reconnects, which is right after a real sleep but here would
+                // just tear down whatever the advertiser is about to establish.
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl.ensureAdvertising()
+                OalLog.i(TAG, "DEBUG ignition sim: complete — watching for reconnect")
+                OalLog.i(TAG, "DEBUG ignition sim: NOTE — this cannot drop the head " +
+                        "unit's Bluetooth radio (BluetoothAdapter.disable() is a " +
+                        "system API), so the phone's link was never broken and it " +
+                        "has no reason to re-dial on its own. Use this to exercise " +
+                        "teardown and endpoint recovery; a real ignition cycle is " +
+                        "still the only way to test the phone re-dialling.")
+            }.onFailure {
+                OalLog.e(TAG, "DEBUG ignition sim failed: ${it.message}")
+            }
+            // Always clear it. A flag that suppresses reconnects and is only
+            // cleared on the happy path would leave wireless dead until the app
+            // restarts — the same latch shape that cost a session earlier.
+            com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                .simulatedIgnitionOff = false
         }
     }
 
@@ -1437,6 +2765,152 @@ class SessionManager(
         screenReceiver = null
     }
 
+    private fun installGmMediaControls() {
+        synchronized(gmMediaControlLock) {
+            _mediaSessionManager?.mediaControlCallback =
+                object : OalMediaSessionManager.MediaControlCallback {
+                    override fun onCommand(command: GmMediaControlPolicy.Command) {
+                        routeMediaSessionCommand(command)
+                    }
+                }
+            registerMuteStateReceiver()
+            syncGmMuteState("controls-installed")
+            OalLog.i(TAG, "GM media controls active; legacy key-remap path unchanged")
+        }
+    }
+
+    private fun routeMediaSessionCommand(command: GmMediaControlPolicy.Command) {
+        val keyCode = GmMediaControlPolicy.keyCodeFor(command)
+
+        val lifecycle = lifecycleGeneration
+        val target = synchronized(sessionStateLock) {
+            aasdkSession?.let { it to it.currentNativeSessionGeneration() }
+        }
+        if (target == null || target.second == 0L) {
+            OalLog.i(
+                TAG,
+                "MediaSession command outcome=rejected: command=$command keycode=$keyCode " +
+                    "lifecycle=$lifecycle reason=no-native-session",
+            )
+            return
+        }
+        val (targetSession, nativeGeneration) = target
+        OalLog.i(
+            TAG,
+            "MediaSession command attempted: command=$command keycode=$keyCode " +
+                "lifecycle=$lifecycle nativeGeneration=$nativeGeneration",
+        )
+        scope.launch {
+            val stillCurrent = synchronized(sessionStateLock) {
+                aasdkSession === targetSession && lifecycle == lifecycleGeneration
+            }
+            val queued = stillCurrent &&
+                targetSession.sendKeyPress(keyCode, nativeGeneration)
+            OalLog.i(
+                TAG,
+                "MediaSession command outcome=${if (queued) "queued" else "rejected"}: " +
+                    "command=$command keycode=$keyCode lifecycle=$lifecycle " +
+                    "nativeGeneration=$nativeGeneration",
+            )
+        }
+    }
+
+    private fun registerMuteStateReceiver() {
+        if (muteStateReceiver != null) return
+        val ctx = context ?: return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
+                when (intent?.action) {
+                    MASTER_MUTE_CHANGED_ACTION -> {
+                        lastKnownMasterMuted = intent.getBooleanExtra(
+                            EXTRA_MASTER_VOLUME_MUTED,
+                            lastKnownMasterMuted,
+                        )
+                        scope.launch { syncGmMuteState("master-broadcast") }
+                    }
+                    STREAM_MUTE_CHANGED_ACTION -> {
+                        if (intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) == AudioManager.STREAM_MUSIC) {
+                            scope.launch { syncGmMuteState("stream-broadcast") }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(MASTER_MUTE_CHANGED_ACTION)
+            addAction(STREAM_MUTE_CHANGED_ACTION)
+        }
+        try {
+            val stickyMaster = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                ctx.registerReceiver(receiver, filter)
+            }
+            if (stickyMaster?.action == MASTER_MUTE_CHANGED_ACTION &&
+                stickyMaster.hasExtra(EXTRA_MASTER_VOLUME_MUTED)
+            ) {
+                lastKnownMasterMuted = stickyMaster.getBooleanExtra(EXTRA_MASTER_VOLUME_MUTED, false)
+            }
+            muteStateReceiver = receiver
+            OalLog.i(TAG, "GM master/stream mute receiver registered")
+        } catch (e: Exception) {
+            OalLog.w(TAG, "GM master/stream mute receiver registration failed: ${e.message}")
+        }
+    }
+
+    private fun primeUnmutedState() {
+        val manager = audioManager ?: return
+        val streamMuted = runCatching { manager.isStreamMute(AudioManager.STREAM_MUSIC) }
+            .getOrDefault(false)
+        if (GmMediaControlPolicy.effectiveMuted(lastKnownMasterMuted, streamMuted)) return
+        val primed = synchronized(sessionStateLock) { aasdkSession }
+            ?.primeHeadUnitMuted(false) ?: false
+        OalLog.i(
+            TAG,
+            "AA audio focus sync outcome=${if (primed) "primed" else "deferred"}: " +
+                "state=GAIN source=built-in-initial-unmuted",
+        )
+    }
+
+    private fun syncGmMuteState(reason: String) {
+        synchronized(gmMediaControlLock) {
+            val manager = audioManager ?: return
+            val masterMuted = lastKnownMasterMuted
+            val streamMuted = runCatching { manager.isStreamMute(AudioManager.STREAM_MUSIC) }
+                .getOrElse {
+                    OalLog.w(TAG, "Failed to read HU media-stream mute ($reason): ${it.message}")
+                    return
+                }
+            val currentSession = synchronized(sessionStateLock) { aasdkSession }
+            val targetMuted = GmMediaControlPolicy.nextMuteState(
+                masterMuted = masterMuted,
+                streamMuted = streamMuted,
+                lastDeliveredMuted = lastDeliveredHuMuted,
+                retainedMuted = currentSession?.desiredHeadUnitMuted,
+            ) ?: return
+
+            OalLog.i(
+                TAG,
+                "HU mute state changed: master=$masterMuted stream=$streamMuted " +
+                    "effective=$targetMuted source=$reason",
+            )
+            val queued = synchronized(sessionStateLock) {
+                if (aasdkSession === currentSession) {
+                    currentSession?.setHeadUnitMuted(targetMuted) ?: false
+                } else {
+                    false
+                }
+            }
+            if (queued) lastDeliveredHuMuted = targetMuted
+            OalLog.i(
+                TAG,
+                "AA audio focus sync outcome=${if (queued) "queued" else "rejected"}: " +
+                    "state=${if (targetMuted) "LOSS" else "GAIN"} source=$reason",
+            )
+        }
+    }
+
     // ------------------------------------------------------------------
     // Debug-only: car sleep/wake simulation via broadcast.
     //
@@ -1446,13 +2920,17 @@ class SessionManager(
     //     --el duration_ms 60000 \
     //     com.openautolink.app
     //
-    // Exposed for integration tests. Action is namespaced under our package
-    // and the receiver is package-internal (RECEIVER_NOT_EXPORTED on T+); on
-    // older platforms it's still package-scoped at the dispatch layer because
-    // we pass the package in the broadcast intent.
+    // Debug-only integration controls. Release builds never register this
+    // receiver. Debug builds keep it exported so adb shell can drive the
+    // ignition and phone-injection scenarios.
     // ------------------------------------------------------------------
     private var debugSleepReceiver: android.content.BroadcastReceiver? = null
+    private fun isDebuggableBuild(): Boolean {
+        val flags = context?.applicationInfo?.flags ?: return false
+        return flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+    }
     private fun registerDebugReceiver() {
+        if (!isDebuggableBuild()) return
         if (debugSleepReceiver != null) return
         val ctx = context ?: return
         val r = object : android.content.BroadcastReceiver() {
@@ -1531,7 +3009,29 @@ class SessionManager(
     }
 
     suspend fun sendControlMessage(message: ControlMessage) {
-        val session = aasdkSession ?: return
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) sendCtl@{
+        // Never enter JNI from the main thread.
+        //
+        // Callers use viewModelScope, which is Dispatchers.Main, so every touch
+        // and key event was a blocking native call on the UI thread. Harmless
+        // while the session is healthy; when a teardown holds the native lock it
+        // parks the main thread behind it. That is what produced the 16.4-second
+        // main-thread stall and ANR on 2026-08-11.
+        val session = aasdkSession
+        if (session == null) {
+            // Say so. This silent return meant every touch vanished while video
+            // streamed perfectly and the log looked healthy — the user could see
+            // maps animating and could not tap anything, and nothing in the log
+            // said why. Rate-limited so a genuinely dead session cannot flood.
+            val now = System.currentTimeMillis()
+            if (now - lastNoSessionWarnAt > NO_SESSION_WARN_INTERVAL_MS) {
+                lastNoSessionWarnAt = now
+                OalLog.w(TAG, "Dropping ${message::class.simpleName} — no session " +
+                        "reference. Input will not reach the phone even if video is " +
+                        "streaming.")
+            }
+            return@sendCtl
+        }
         when (message) {
             is ControlMessage.Touch -> {
                 if (message.pointers != null && message.pointers.isNotEmpty()) {
@@ -1544,8 +3044,8 @@ class SessionManager(
                         ids, xs, ys
                     )
                 } else {
-                    val x = message.x ?: return
-                    val y = message.y ?: return
+                    val x = message.x ?: return@sendCtl
+                    val y = message.y ?: return@sendCtl
                     session.sendTouchEvent(
                         message.action, message.pointerId ?: 0, x, y, 1
                     )
@@ -1569,13 +3069,15 @@ class SessionManager(
                     if (lastSentNightMode != it) { lastSentNightMode = it; session.sendNightMode(it) }
                 }
                 message.driving?.let {
-                    if (lastSentDriving != it) { lastSentDriving = it; session.sendDrivingStatus(it) }
+                    val drv = if (alwaysInPark) false else it
+                    if (lastSentDriving != drv) { lastSentDriving = drv; session.sendDrivingStatus(drv) }
                 }
             }
             is ControlMessage.Gnss -> {
                 // GPS forwarded via LocationListener, not control messages
             }
             else -> {}
+        }
         }
     }
 
@@ -1626,6 +3128,56 @@ class SessionManager(
         }
     }
 
+    /**
+     * Video-stall watchdog. Fires when video frames STOP ARRIVING from the
+     * phone while we believe we're actively streaming — the freeze class that
+     * [watchKeyframeNeeds] cannot catch (that only reacts to decode FAILURES,
+     * but here the decoder is simply starved because nothing arrives).
+     *
+     * Two-stage recovery, both guarded against legitimate pauses:
+     *   1. after [VIDEO_STALL_KEYFRAME_MS] with no frame → requestKeyframe()
+     *      (cheap nudge; may un-wedge a video-only flow stall).
+     *   2. after [VIDEO_STALL_RECONNECT_MS] with no frame → forceReconnect()
+     *      (the half-open-TCP hammer; a keyframe can't cross a dead pipe).
+     * A [VIDEO_STALL_WARMUP_MS] grace from entering STREAMING avoids racing the
+     * first-frame warmup, and we skip entirely while going idle / not STREAMING.
+     */
+    private suspend fun watchVideoStall() {
+        var reconnectRequested = false
+        while (true) {
+            delay(1000)
+            if (_sessionState.value != SessionState.STREAMING || isGoingIdle) {
+                reconnectRequested = false
+                continue
+            }
+            val last = lastVideoFrameArrivedMs
+            if (last == 0L) continue  // no frame yet this session — warmup
+            val now = SystemClock.elapsedRealtime()
+            val stallMs = now - last
+            // Warmup grace: don't act until at least one frame is well past the
+            // STREAMING transition (last is only set once frames actually flow).
+            if (stallMs < VIDEO_STALL_KEYFRAME_MS) {
+                reconnectRequested = false
+                continue
+            }
+            if (stallMs >= VIDEO_STALL_RECONNECT_MS) {
+                if (!reconnectRequested) {
+                    reconnectRequested = true
+                    OalLog.w(TAG, "Video stall ${stallMs}ms — forcing reconnect")
+                    DiagnosticLog.w("video", "Video stall ${stallMs}ms (no frames) — forceReconnect")
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        aasdkSession?.forceReconnect("video stall ${stallMs}ms")
+                    }
+                }
+            } else {
+                // 4s..7s window: cheap keyframe nudge, once per stall episode.
+                OalLog.w(TAG, "Video stall ${stallMs}ms — requesting keyframe")
+                DiagnosticLog.w("video", "Video stall ${stallMs}ms (no frames) — requestKeyframe")
+                requestKeyframe()
+            }
+        }
+    }
+
     private suspend fun watchCallState() {
         val player = _audioPlayer ?: return
         player.callState.collect { state ->
@@ -1638,20 +3190,52 @@ class SessionManager(
         }
     }
 
-    private fun handleControlMessage(message: ControlMessage) {
-        when (message) {
+    private fun handleControlMessage(sourceSession: AasdkSession, message: ControlMessage) {
+        synchronized(sessionStateLock) {
+            if (aasdkSession !== sourceSession) {
+                OalLog.i(TAG, "Ignoring control message from stale session: ${message::class.simpleName}")
+                return@synchronized
+            }
+            when (message) {
             is ControlMessage.PhoneConnected -> {
                 _remoteDiagnostics?.log(DiagnosticLevel.INFO, "session", "Phone connected: ${message.phoneName}")
-                _sessionState.value = SessionState.STREAMING
-                _statusMessage.value = "Streaming"
-                aasdkSession?.let { startLocationForwarding(it) }
-                _vehicleDataForwarder?.start()
-                _imuForwarder?.start()
+                resetLatchedVehicleSensorState("phone_connected")
+                seedCurrentUiNightMode("phone_connected")
+                val accepted = synchronized(sessionStateLock) {
+                    if (aasdkSession === sourceSession) {
+                        val startStreamingServices = shouldStartStreamingServices(
+                            _sessionState.value,
+                            SessionState.STREAMING,
+                        )
+                        _sessionState.value = SessionState.STREAMING
+                        com.openautolink.app.diagnostics.EvContributionService.onProjectionStateChanged(SessionState.STREAMING)
+                        _statusMessage.value = "Streaming"
+                        if (startStreamingServices) {
+                            startStreamingServicesLocked(sourceSession)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!accepted) {
+                    OalLog.i(TAG, "Ignoring PhoneConnected effects from stale session")
+                    return
+                }
+                // The native "session started" callback reports CONNECTED. This
+                // PhoneConnected message is the actual STREAMING boundary. Queue
+                // sync outside sessionStateLock so GM/session lock order stays
+                // consistent with settings and broadcast paths.
+                scope.launch { syncGmMuteState("phone-connected") }
+                // Reset the stall watchdog baseline: give the fresh session a
+                // full warmup window before it can fire (avoids a stale
+                // timestamp from a prior session tripping it immediately).
+                lastVideoFrameArrivedMs = SystemClock.elapsedRealtime() + VIDEO_STALL_WARMUP_MS
             }
             is ControlMessage.PhoneDisconnected -> {
                 _remoteDiagnostics?.log(DiagnosticLevel.INFO, "session", "Phone disconnected: ${message.reason}")
                 _gnssForwarder?.stop()
-                _vehicleDataForwarder?.stop()
+                detachProcessVehicleSession()
                 _imuForwarder?.stop()
                 stopDirectLocationForwarding()
                 _navigationDisplay.clear()
@@ -1706,6 +3290,7 @@ class SessionManager(
             }
             is ControlMessage.NavStateClear -> {
                 _navigationDisplay.clear()
+                _vehicleEnergyForecast.value = null
                 ClusterNavigationState.clear()
             }
             is ControlMessage.MediaMetadata -> {
@@ -1766,6 +3351,7 @@ class SessionManager(
                 _phoneSignalStrength.value = message.signalStrength
             }
             else -> {}
+            }
         }
     }
 
@@ -1849,7 +3435,33 @@ class SessionManager(
 
     private fun sendEnergyModelWithTuning(
         session: AasdkSession, batteryWh: Int, capacityWh: Int, rangeM: Int, chargeW: Int,
+        logSafetyInfo: Boolean,
     ) {
+        val learnerReady = evLearnedEstimator?.activeSnapshot?.value?.usable == true
+        val requestedMode = when {
+            !evTuningEnabled && evUseEpaBaseline -> "epa-baseline"
+            else -> evDrivingMode
+        }
+        val activation = EvLearningActivationPolicy.evaluate(
+            tuningEnabled = evTuningEnabled || evUseEpaBaseline,
+            requestedMode = requestedMode,
+            learnerReady = learnerReady,
+        )
+        if (logSafetyInfo) {
+            DiagnosticLog.i(
+                "vem_safety",
+                "requested=${activation.requestedMode} learnerReady=${activation.learnerReady} " +
+                    "wireEffective=${activation.wireEffectiveMode} safetyHolds=${activation.safetyHolds.joinToString(",")}",
+            )
+        }
+        if (!activation.wireTuningAllowed) {
+            // Production safety chokepoint: neither learned nor manually/profile-tuned
+            // coefficients may reach the external VEM until its semantics and receiver
+            // behavior have been validated. Observer/collector lifecycle is irrelevant.
+            session.sendEnergyModel(batteryWh, capacityWh, rangeM, chargeW)
+            return
+        }
+
         // EPA baseline path: master tuning OFF, but user opted in to "use EPA
         // as baseline". Apply driving Wh/km and max charge kW from the bundled
         // profile when available. All other fields stay at hardcoded defaults
@@ -1880,6 +3492,18 @@ class SessionManager(
         )
     }
 
+    private fun currentEvLearningActivation(learnerReady: Boolean): EvLearningActivationPolicy.State {
+        val requestedMode = when {
+            !evTuningEnabled && evUseEpaBaseline -> "epa-baseline"
+            else -> evDrivingMode
+        }
+        return EvLearningActivationPolicy.evaluate(
+            tuningEnabled = evTuningEnabled || evUseEpaBaseline,
+            requestedMode = requestedMode,
+            learnerReady = learnerReady,
+        )
+    }
+
     private fun evTuningSummary(batteryWh: Int, rangeM: Int): String {
         if (!evTuningEnabled) return ""
         val drv = when (evDrivingMode) {
@@ -1901,21 +3525,33 @@ class SessionManager(
             " res=${evReservePct}% chg=${evMaxChargeKw}kW]"
     }
 
-    fun forceSendEnergyModel(): Boolean {
-        val session = aasdkSession ?: return false
-        val vd = _vehicleDataForwarder?.latestVehicleData?.value ?: return false
-        if (vd.evBatteryLevelWh == null && vd.evBatteryCapacityWh == null) return false
+    private fun rejectCurrentEnergyModel(reason: String, detail: String): Boolean {
+        DiagnosticLog.w("vem", "sendCurrentEnergyModel[$reason] rejected: $detail")
+        return false
+    }
+
+    private fun sendCurrentEnergyModel(reason: String): Boolean {
+        val session = aasdkSession ?: return rejectCurrentEnergyModel(reason, "no-session")
+        val vd = _vehicleDataForwarder?.latestVehicleData?.value
+            ?: return rejectCurrentEnergyModel(reason, "no-forwarder")
         val batteryWh = vd.evBatteryLevelWh?.toInt() ?: 0
         val capacityWh = vd.evBatteryCapacityWh?.toInt() ?: 0
         val rangeM = ((vd.rangeKm ?: 0f) * 1000).toInt()
+        if (batteryWh <= 0 || capacityWh <= 0 || rangeM <= 0) {
+            return rejectCurrentEnergyModel(reason, "no-ev-snapshot")
+        }
         val chargeW = vd.evChargeRateW?.toInt() ?: 0
         DiagnosticLog.i(
             "vem",
-            "forceSendEnergyModel: level=${batteryWh}Wh cap=${capacityWh}Wh range=${rangeM}m charge=${chargeW}W${evTuningSummary(batteryWh, rangeM)}",
+            "sendCurrentEnergyModel[$reason]: level=${batteryWh}Wh cap=${capacityWh}Wh range=${rangeM}m charge=${chargeW}W${evTuningSummary(batteryWh, rangeM)}",
         )
-        sendEnergyModelWithTuning(session, batteryWh, capacityWh, rangeM, chargeW)
+        sendEnergyModelWithTuning(
+            session, batteryWh, capacityWh, rangeM, chargeW, logSafetyInfo = true,
+        )
         return true
     }
+
+    fun forceSendEnergyModel(): Boolean = sendCurrentEnergyModel("manual")
 
     /** Snapshot of the currently matched EV profile, for the tuning UI. */
     data class EvProfileMatch(

@@ -7,9 +7,13 @@
  */
 #pragma once
 
+#include "gal_version_policy.h"
+#include "ev_model_diagnostics.h"
+
 #include <memory>
 #include <thread>
 #include <atomic>
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <string>
@@ -35,7 +39,6 @@
 #include <aasdk/Channel/MediaSink/Audio/Channel/MediaAudioChannel.hpp>
 #include <aasdk/Channel/MediaSink/Audio/Channel/GuidanceAudioChannel.hpp>
 #include <aasdk/Channel/MediaSink/Audio/Channel/SystemAudioChannel.hpp>
-#include <aasdk/Channel/MediaSink/Audio/Channel/TelephonyAudioChannel.hpp>
 #include <aasdk/Channel/MediaSource/MediaSourceService.hpp>
 #include <aasdk/Channel/MediaSource/IMediaSourceServiceEventHandler.hpp>
 #include <aasdk/Channel/SensorSource/SensorSourceService.hpp>
@@ -53,6 +56,9 @@
 #include <aasdk/Channel/MediaPlaybackStatus/IMediaPlaybackStatusServiceEventHandler.hpp>
 #include <aasdk/Channel/PhoneStatus/PhoneStatusService.hpp>
 #include <aasdk/Channel/PhoneStatus/IPhoneStatusServiceEventHandler.hpp>
+#include <aap_protobuf/service/media/shared/message/MediaConfig.pb.h>
+#include <aap_protobuf/service/media/shared/message/MediaOptions.pb.h>
+#include <aap_protobuf/service/navigationstatus/VehicleEnergyForecast.pb.h>
 
 namespace openautolink::jni {
 
@@ -93,8 +99,24 @@ public:
      */
     void start(JNIEnv* env, jobject transportPipe, jobject callback, jobject sdrConfig);
 
-    /** Stop the session gracefully (sends ByeBye). */
+    /**
+     * Stop the session. NOTE: this does NOT send a ByeBye — it closes the
+     * transport abruptly. Use [shutdownGracefully] when the disconnect is
+     * expected (ignition off, user exit) so the phone is told rather than left
+     * to discover it via its ping timeout.
+     */
     void stop();
+
+    /**
+     * Graceful disconnect: send the protocol's ByeBye (ShutdownRequest) so the
+     * phone learns the head unit is going away, then tear down.
+     *
+     * Without this, stop() closes the socket abruptly and the phone only
+     * notices when its ~9s ping watchdog fires — which is what makes a
+     * post-ignition-off reconnect slow and messy. Falls back to a plain stop()
+     * if the ByeBye cannot be sent or is not acknowledged within timeoutMs.
+     */
+    void shutdownGracefully(const std::string& reason, int timeoutMs);
 
     /** Send touch event to phone. */
     void sendTouchEvent(int action, int pointerId, float x, float y, int pointerCount);
@@ -105,6 +127,9 @@ public:
 
     /** Send key event to phone. */
     void sendKeyEvent(int keyCode, bool isDown);
+
+    /** Queue a complete down/up media-key press as one native operation. */
+    bool sendKeyPress(int keyCode);
 
     /** Send GPS location to phone. */
     void sendGpsLocation(double lat, double lon, double alt,
@@ -140,9 +165,19 @@ public:
     /** Send unsolicited AUDIO_FOCUS_STATE_GAIN to phone. */
     void sendUnsolicitedAudioFocusGain();
 
+    /** Mirror HU mute/unmute into unsolicited AA audio-focus notifications. */
+    bool setHeadUnitMuted(bool muted);
+
+    /** Record initial HU mute state without emitting a focus notification. */
+    bool primeHeadUnitMuted(bool muted);
+
     // ---- IControlServiceChannelEventHandler ----
     void onVersionResponse(uint16_t majorCode, uint16_t minorCode,
                            aap_protobuf::shared::MessageStatus status) override;
+    void onVersionResponse(uint16_t majorCode, uint16_t minorCode,
+                           aap_protobuf::shared::MessageStatus status,
+                           const aasdk::common::DataConstBuffer& trailingBytes) override;
+    void onVersionResponseMalformed(size_t payloadSize) override;
     void onHandshake(const aasdk::common::DataConstBuffer& payload) override;
     void onServiceDiscoveryRequest(
         const aap_protobuf::service::control::message::ServiceDiscoveryRequest& request) override;
@@ -177,10 +212,13 @@ public:
         aasdk::messenger::Timestamp::ValueType timestamp,
         const aasdk::common::DataConstBuffer& buffer) override;
     void onMediaIndication(const aasdk::common::DataConstBuffer& buffer) override;
+    void onMediaOptions(const aasdk::common::DataConstBuffer& buffer) override;
     void onVideoFocusRequest(
         const aap_protobuf::service::media::video::message::VideoFocusRequestNotification& request) override;
 
     // ---- Dispatch methods (called by handler classes → JNI) ----
+    void dispatchAudioStart(int purpose, int sampleRate, int channels);
+    void dispatchAudioStop(int purpose);
     void dispatchAudioFrame(const uint8_t* data, size_t size, int purpose, int sampleRate, int channels);
     void dispatchMicRequest(bool open);
     void dispatchNavStatus(int status);
@@ -214,6 +252,12 @@ private:
     void releaseEnv(bool attached);
     void callVoidCallback(jmethodID method);
 
+    // Route a native diagnostic line into the Kotlin DiagnosticLog (the triaged
+    // log that gets uploaded). level: 0=d 1=i 2=w 3=e. Safe to call from the io
+    // thread; no-op if the callback isn't wired yet.
+    void nativeDiag(int level, const char* tag, const std::string& msg);
+    void logEnergyModelDiagOnce(uint32_t outcomeBit, int level, const std::string& msg);
+
     JavaVM* jvm_;
     jobject callbackRef_ = nullptr;
 
@@ -235,7 +279,6 @@ private:
     std::shared_ptr<aasdk::channel::mediasink::audio::AudioMediaSinkService> mediaAudioChannel_;
     std::shared_ptr<aasdk::channel::mediasink::audio::AudioMediaSinkService> guidanceAudioChannel_;
     std::shared_ptr<aasdk::channel::mediasink::audio::AudioMediaSinkService> systemAudioChannel_;
-    std::shared_ptr<aasdk::channel::mediasink::audio::AudioMediaSinkService> telephonyAudioChannel_;
     std::shared_ptr<aasdk::channel::inputsource::InputSourceService> inputChannel_;
     std::shared_ptr<aasdk::channel::sensorsource::SensorSourceService> sensorChannel_;
     std::shared_ptr<aasdk::channel::navigationstatus::NavigationStatusService> navChannel_;
@@ -248,7 +291,6 @@ private:
     std::shared_ptr<JniAudioSinkHandler> mediaAudioHandler_;
     std::shared_ptr<JniAudioSinkHandler> guidanceAudioHandler_;
     std::shared_ptr<JniAudioSinkHandler> systemAudioHandler_;
-    std::shared_ptr<JniAudioSinkHandler> telephonyAudioHandler_;
     std::shared_ptr<JniSensorHandler> sensorHandler_;
     std::shared_ptr<JniInputHandler> inputHandler_;
     std::shared_ptr<JniNavStatusHandler> navHandler_;
@@ -263,12 +305,25 @@ private:
     std::atomic<bool> pingOutstanding_{false};
     std::atomic<bool> aborted_{false};
     std::atomic<bool> sessionStoppedFired_{false};
+    std::atomic<bool> headUnitMuted_{false};
+    std::atomic<bool> headUnitMuteExplicit_{false};
+    // IO-thread confined; reset only when an async send fails.
+    int lastQueuedHeadUnitMute_ = -1;
     // Reason string passed to Kotlin onSessionStopped. Defaults to "stopped";
     // ByeByeRequest from phone overrides this (e.g. "byebye_user_selection" when
     // the user taps the Exit button in the AA app launcher) so Kotlin can decide
     // whether to suppress auto-reconnect.
     std::string stopReason_{"stopped"};
+    /** Set once a ByeBye has been dispatched, so two callers cannot double-send. */
+    std::atomic<bool> byeByeSent_{false};
     std::atomic<int> negotiatedCodecType_{0};
+    std::atomic<int> activeVideoSessionId_{0};
+    std::atomic<int> requestedGalMajor_{1};
+    std::atomic<int> requestedGalMinor_{7};
+    std::atomic<uint64_t> galEnvelopeSequence_{0};
+    std::atomic<uint32_t> energyModelDiagMask_{0};
+    evdiag::Sampler energyModelSampler_; // IO-thread confined; one native-session token
+
     // Current video focus state for the main display.
     // 1 = VIDEO_FOCUS_PROJECTED (default — we always project on AAOS).
     // Tracking this lets onVideoFocusRequest reply with our actual current
@@ -290,14 +345,54 @@ private:
 
     void sendPing();
     void schedulePing();
+    bool flushHeadUnitAudioFocusState(bool suppressInitialUnmuted);
+    bool sendUnsolicitedAudioFocusState(int state);
 
 public:
+    bool shouldSendAudioAcks() const { return sdrConfig_.sendAudioAcks; }
+    int audioAckSessionId(int activeSessionId) const {
+        return gal::mediaAckSessionId(sdrConfig_.useActiveMediaSessionIds, activeSessionId);
+    }
+    int videoAckSessionId(int activeSessionId) const {
+        return gal::mediaAckSessionId(sdrConfig_.useActiveMediaSessionIds, activeSessionId);
+    }
+    int mediaSetupMaxUnacked() const { return sdrConfig_.mediaSetupMaxUnacked; }
+    int expectedHevcGopFrames() const {
+        return sdrConfig_.hevcKeyframeIntervalSeconds * std::max(0, sdrConfig_.videoFps);
+    }
+    void reportGalStartEnvelope(
+        const char* channel,
+        const aap_protobuf::service::media::shared::message::Start& indication);
+    void reportGalRawEnvelope(
+        const char* channel,
+        const char* envelope,
+        const aasdk::common::DataConstBuffer& buffer);
+    void reportGalPayload(
+        const char* channel,
+        const char* envelope,
+        const uint8_t* data,
+        size_t size);
+    void reportMediaOptions(
+        const char* channel,
+        const aasdk::common::DataConstBuffer& buffer);
+    void reportVehicleEnergyForecast(
+        const aasdk::common::DataConstBuffer& buffer);
+
     /**
      * Centralized channel-error reporting. Called by per-channel handlers.
      * Coalesces log spam and escalates to triggerAbort() when many errors
      * fire in a short window (indicates remote disconnect / dead transport).
      */
     void reportChannelError(const char* channelName, const aasdk::error::Error& e);
+
+    /**
+     * Notify Kotlin that the phone subscribed to a sensor type, so the VHAL
+     * layer can push current state immediately. Gearhead treats a missing
+     * SENSOR_DRIVING_STATUS_DATA sample as FULLY_RESTRICTED(31) rather than
+     * unknown, so waiting for a VHAL change event leaves a parked car with no
+     * keyboard/voice input forever. See issue #61.
+     */
+    void notifySensorSubscribed(int sensorType);
 
     /**
      * Force-stop the session asynchronously without joining ioThread (safe
@@ -326,8 +421,18 @@ private:
         bool hideClock = false;
         bool hideSignal = false;
         bool hideBattery = false;
+        bool gpsForwarding = true;
         bool autoNegotiate = true;
         std::string videoCodec = "h265";
+        int requestedGalMajor = 1;
+        int requestedGalMinor = 7;
+        int mediaSetupMaxUnacked = 30;
+        bool sendAudioAcks = true;
+        bool requireMinimumCompatibleResponse = false;
+        bool modernDisplayPolicy = false;
+        bool singleVideoCodecFamily = false;
+        bool useActiveMediaSessionIds = false;
+        int hevcKeyframeIntervalSeconds = 60;
         int realDensity = 0;
         int safeAreaTop = 0;
         int safeAreaBottom = 0;
@@ -347,13 +452,6 @@ private:
         // When true, ignore marginWidth/marginHeight and auto-compute from
         // panel AR. When false, send the literal user-set values.
         bool autoMargins = true;
-        // When true, advertise the AA telephony audio sink + open the
-        // matching channel so the phone streams call audio (mic + speaker)
-        // over AA instead of falling back to BT HFP. Default off because
-        // historically this crashed AA when paired with no HFP — kept as
-        // an opt-in toggle so we can validate per-device before flipping
-        // the default.
-        bool enableTelephonyAudio = false;
     };
     SdrConfig sdrConfig_;
 
@@ -364,11 +462,14 @@ private:
         jmethodID onVideoFrame = nullptr;
         jmethodID onVideoCodecConfigured = nullptr;
         jmethodID onAudioFrame = nullptr;
+        jmethodID onAudioStart = nullptr;
+        jmethodID onAudioStop = nullptr;
         jmethodID onMicRequest = nullptr;
         jmethodID onNavigationStatus = nullptr;
         jmethodID onNavigationTurn = nullptr;
         jmethodID onNavigationDistance = nullptr;
         jmethodID onNavigationFullState = nullptr;
+        jmethodID onVehicleEnergyForecast = nullptr;
         jmethodID onMediaMetadata = nullptr;
         jmethodID onMediaPlayback = nullptr;
         jmethodID onPhoneStatus = nullptr;
@@ -376,6 +477,8 @@ private:
         jmethodID onVoiceSession = nullptr;
         jmethodID onAudioFocusRequest = nullptr;
         jmethodID onError = nullptr;
+        jmethodID onNativeLog = nullptr;
+        jmethodID onSensorSubscribed = nullptr;
     };
     CallbackMethods cbMethods_;
 };

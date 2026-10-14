@@ -27,22 +27,42 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class MediaCodecDecoder(
     private val codecPreference: String = "h264",
-    private val scalingMode: String = "letterbox" // "letterbox" or "crop"
+    private val scalingMode: String = "letterbox", // "letterbox" or "crop"
+    private val seedIdrThresholds: SeedIdrThresholds = SeedIdrThresholds(),
+    private val onSessionRestartNeeded: (String) -> Unit = {},
 ) : VideoDecoder {
 
     companion object {
         private const val TAG = "MediaCodecDecoder"
+
+        /**
+         * How long to drop P-frames waiting for a fresh IDR after re-attach.
+         *
+         * There is no reliable way to ask the phone for one: the request is a
+         * VideoFocusIndication, which gearhead ignores for this purpose. Past
+         * this point a brief patch of blockiness is much better than a picture
+         * frozen indefinitely.
+         */
+        private const val AWAITING_IDR_TIMEOUT_MS = 3_000L
         private const val INPUT_TIMEOUT_US = 16000L // 16ms — one frame period at 60fps
         private const val INPUT_TIMEOUT_BEHIND_US = 5000L // 5ms — shorter when catching up
         private const val OUTPUT_TIMEOUT_US = 1000L // 1ms timeout for output drain
         private const val STATS_INTERVAL_MS = 500L
-        // Minimum IDR size to be considered a real picture (not encoder startup seed).
-        // Real IDRs at any supported resolution are 50KB+. Seed IDRs are ~900 bytes.
-        private const val MIN_REAL_IDR_BYTES = 4096
+        // Seed cutoffs are codec-specific and user-configurable. The archive has
+        // an 8,176-byte H.264 startup splash, 898-1,075-byte H.265 placeholders,
+        // and legitimate H.265 content IDRs down to 43,026 bytes. One global
+        // 50,000-byte cutoff therefore blanked Clark's healthy stream for 2.5s.
         // After accepting a seed IDR, silently decode P-frames for this long before
         // rendering. Gives the decoder time to accumulate picture content from P-frames
         // so the first visible frame is mostly complete rather than green.
         private const val SEED_WARMUP_MS = 2500L
+    }
+
+    init {
+        val message = "Seed IDR thresholds: h264=${seedIdrThresholds.h264Bytes} " +
+            "h265=${seedIdrThresholds.h265Bytes} vp9=${seedIdrThresholds.vp9Bytes}"
+        Log.i(TAG, message)
+        DiagnosticLog.i("video", message)
     }
 
     private val _decoderState = MutableStateFlow(DecoderState.IDLE)
@@ -71,17 +91,51 @@ class MediaCodecDecoder(
     private var mimeType: String = CodecSelector.codecToMime(codecPreference)
     private var detectedCodec: String = codecPreference
 
+    // ---- #18 H.265 green-startup diagnostics -------------------------------
+    // Purpose: separate the three candidate causes of "green for the first 60s"
+    // that are indistinguishable in the current logs:
+    //   (a) a non-picture keyframe (gearhead's ~8176B splash) opening the render
+    //       gate, then 60s of P-frames anchored to it (gearhead's wireless
+    //       keyframe interval is hard-coded to 60s — teardown p000/acgw.java);
+    //   (b) H.265 SPS parse failure -> decoder configured at fallback 1920x1080
+    //       while the stream is actually 1440p/4K;
+    //   (c) colour-standard mismatch (gearhead sets BT.709 explicitly on its HEVC
+    //       encoder, p000/iiw.java; we never set KEY_COLOR_STANDARD on the decoder).
+    // Counters are reset on each codec config so they describe the current stream.
+    /** P-frames fed to the decoder since the last IDR. Distinguishes "P-frames
+     *  flowing but never re-anchored" from "encoder silent" — opposite fixes. */
+    private val pFramesSinceIdr = AtomicLong(0)
+    /** Wall-clock of the last IDR that opened the render gate. */
+    @Volatile private var lastRealIdrMs = 0L
+    /** Count of IDRs seen this stream, by classification. */
+    private var realIdrCount = 0
+    private var subThresholdIdrCount = 0
+
+    /** True when the current stream is H.265 — gates the verbose #18 logging. */
+    private fun isH265Stream(): Boolean =
+        detectedCodec == "h265" || detectedCodec == "hevc" || mimeType == CodecSelector.MIME_H265
+
+    /** Emit the #18 diagnostic line for an IDR, naming the branch that consumed it. */
+    private fun logIdrDiag(branch: String, frame: VideoFrame) {
+        if (!isH265Stream()) return
+        val thresholdBytes = SeedIdrPolicy.thresholdBytes(detectedCodec, seedIdrThresholds)
+        val sinceLast = if (lastRealIdrMs > 0) System.currentTimeMillis() - lastRealIdrMs else -1L
+        val msg = "H265-IDR branch=$branch size=${frame.data.size}B " +
+                "threshold=$thresholdBytes pSinceLastIdr=${pFramesSinceIdr.get()} " +
+                "msSinceLastIdr=$sinceLast real=$realIdrCount sub=$subThresholdIdrCount " +
+                "renderGate=$renderingEnabled outFmt=$outputFormatReceived"
+        Log.i(TAG, msg)
+        DiagnosticLog.i("video", msg)
+    }
+    // -----------------------------------------------------------------------
+
     /**
      * Set the negotiated codec type from the AA protocol (video setup response).
      * Must be called before video frames arrive.
-     * @param aaCodecType aasdk MediaCodecType: 3=H.264, 5=H.264_BP, 7=H.265
+     * @param aaCodecType aasdk MediaCodecType: 3=H.264, 5=VP9, 7=H.265
      */
     fun setNegotiatedCodec(aaCodecType: Int) {
-        val newCodec = when (aaCodecType) {
-            7 -> "h265"
-            3, 5 -> "h264"
-            else -> return
-        }
+        val newCodec = SeedIdrPolicy.codecForAaType(aaCodecType) ?: return
         if (newCodec != detectedCodec) {
             val newMime = CodecSelector.codecToMime(newCodec)
             Log.i(TAG, "Negotiated codec from AA protocol: $newCodec ($newMime) — was $detectedCodec ($mimeType)")
@@ -137,6 +191,54 @@ class MediaCodecDecoder(
     // The bridge-side fix (no stale IDR replay) ensures the first IDR the app
     // receives is always fresh from the phone, so a single-IDR gate suffices.
     @Volatile private var renderingEnabled = false
+    // After replaying a cached IDR on surface re-attach, P-frames will
+    // reference content we never decoded (we missed everything between
+    // the cached IDR and now). Feed them to the decoder → blocky artifacts.
+    // Instead, drop all P-frames until a fresh real IDR arrives from the
+    // phone, showing a frozen-but-clean cached frame in the meantime.
+    @Volatile private var awaitingFreshIdr = false
+
+    /** When [awaitingFreshIdr] was armed, so the gate cannot latch forever. */
+    @Volatile private var awaitingFreshIdrSince = 0L
+
+    /**
+     * Timestamp of the last real IDR, used to predict when the next one is due.
+     *
+     * The phone sends them on its own GOP schedule and ignores our requests, so
+     * the only honest progress bar is one built from observed history. Measured
+     * across the log archive: median 139s between IDRs, p90 173s, max 263s.
+     */
+    @Volatile private var lastRealIdrAtMs = 0L
+
+    /**
+     * True while the surface is detached and the codec must not be fed.
+     *
+     * Queueing into a codec whose output surface was destroyed throws on every
+     * call and leaves it unusable, which defeats the point of keeping it.
+     */
+    @Volatile private var inputPaused = false
+
+    /** When the current keyframe wait started, for the progress readout. */
+    @Volatile private var keyframeWaitSince = 0L
+
+    /** Observed intervals between real IDRs, newest last. Small on purpose. */
+    private val idrIntervals = ArrayDeque<Long>()
+
+    /**
+     * Best estimate of the phone's IDR period, in ms, or null before we have
+     * seen two. Median of observed intervals — resistant to the one-off long
+     * gap that follows a reconnect.
+     */
+    val estimatedIdrPeriodMs: Long?
+        get() = synchronized(idrIntervals) {
+            if (idrIntervals.size < 2) null
+            else idrIntervals.sorted()[idrIntervals.size / 2]
+        }
+
+    /** How long the picture has been frozen waiting for a fresh IDR, or null. */
+    val awaitingIdrForMs: Long?
+        get() = if (awaitingFreshIdr && awaitingFreshIdrSince > 0)
+            System.currentTimeMillis() - awaitingFreshIdrSince else null
     // Skip first few frames after codec init to avoid green hue from resolution
     // transition. When codec is configured at 1920x1080 but video is 2560x1440,
     // the first frames decode with wrong color plane alignment until the codec
@@ -144,12 +246,59 @@ class MediaCodecDecoder(
     @Volatile private var outputFormatReceived = false
 
     override fun attach(surface: Surface, width: Int, height: Int) {
+        if (!surface.isValid) {
+            Log.w(TAG, "Ignoring invalid output surface ${width}x${height}")
+            DiagnosticLog.w("video", "Invalid output surface ignored: ${width}x${height}")
+            return
+        }
         val surfaceChanged = this.surface !== surface
         this.surface = surface
         this.surfaceWidth = width
         this.surfaceHeight = height
         Log.i(TAG, "Surface attached: ${width}x${height} (surfaceChanged=$surfaceChanged, codecActive=${codec != null}, receivedIdr=$receivedIdr, renderingEnabled=$renderingEnabled)")
         DiagnosticLog.i("video", "Surface attached: ${width}x${height} surfaceChanged=$surfaceChanged codecActive=${codec != null} renderGate=$renderingEnabled")
+
+        // Fast path: a live codec can be handed the new surface directly.
+        //
+        // This is the return half of the detach() change — swapping the output
+        // surface keeps the decode chain and its P-frame anchor intact, so the
+        // picture comes back immediately instead of waiting out the phone's
+        // ~139s median IDR interval. Only available while the codec still
+        // exists, which is why detach() no longer releases it.
+        if (surfaceChanged && codec != null) {
+            // Use attach()'s non-null parameter, not the nullable field.
+            // setOutputSurface throws on null and detach() sets the field null.
+            val target = surface ?: return
+            val swapped = runCatching { codec?.setOutputSurface(target) }.isSuccess
+            when (SurfaceRecoveryPolicy.afterSwap(
+                swapSucceeded = swapped,
+                hasCachedRealIdr = cachedIdrFrame != null,
+            )) {
+                SurfaceRecoveryAction.KEEP_LIVE_CODEC -> {
+                    inputPaused = false
+                    Log.i(TAG, "Swapped output surface on the live codec — no reconfigure needed")
+                    DiagnosticLog.i("video", "Output surface swapped on live codec — video resumes immediately")
+                    // The chain was never broken, so nothing to re-anchor.
+                    awaitingFreshIdr = false
+                    renderingEnabled = true
+                    return
+                }
+                SurfaceRecoveryAction.RESTART_SESSION -> {
+                    inputPaused = false
+                    Log.w(TAG, "setOutputSurface rejected with no cached real IDR — restarting the AA session")
+                    DiagnosticLog.w("video", "Output surface swap failed without cached IDR — restarting session")
+                    releaseCodec()
+                    onSessionRestartNeeded("surface swap rejected without cached IDR")
+                    return
+                }
+                SurfaceRecoveryAction.RECONFIGURE_WITH_CACHED_IDR -> {
+                    inputPaused = false
+                    Log.w(TAG, "setOutputSurface rejected — reconfiguring from the cached real IDR")
+                    DiagnosticLog.w("video", "setOutputSurface rejected — reconfiguring codec from cached IDR")
+                    releaseCodec()
+                }
+            }
+        }
 
         // Only reconfigure codec if the Surface object itself changed (e.g., after surfaceDestroyed).
         // Size-only changes don't require codec reset — MediaCodec renders to whatever size the surface is.
@@ -165,15 +314,77 @@ class MediaCodecDecoder(
                     DiagnosticLog.i("video", "Replaying cached IDR (${cachedIdr.data.size} bytes) after surface attach")
                     cachedIdrFrame = null
                     handleKeyframe(cachedIdr)
+                    // Cached IDR gives us a fast unblank, but it's only the
+                    // anchor frame for a P-frame chain we no longer have
+                    // (we missed everything between when the IDR was sent
+                    // and now). Drop all P-frames until a fresh real IDR
+                    // arrives — shows a frozen-but-clean cached frame
+                    // instead of progressively-corrupting blocky garbage.
+                    awaitingFreshIdr = true
+                    awaitingFreshIdrSince = System.currentTimeMillis()
+                    // TRUE, not false: this is exactly the state the "waiting for
+                    // video" indicator exists to describe. It was cleared here, so
+                    // waitingForKeyframe read false during the one situation the
+                    // user actually sees — a frozen cached frame with the stream
+                    // reporting healthy.
+                    _needsKeyframe = true
+                    if (keyframeWaitSince == 0L) keyframeWaitSince = System.currentTimeMillis()
+                    _needsKeyframeFlow.value = true
+                    // Publish immediately. updateStats() normally runs off the
+                    // decode path, and during a black screen nothing decodes —
+                    // so the flag the "waiting for video" indicator reads was
+                    // only ever pushed once video was already back.
+                    updateStats(null)
                 } else {
-                    _needsKeyframe = false
+                    // No cached IDR to replay: the screen is blank until the
+                    // phone sends one, which is exactly the wait to advertise.
+                    _needsKeyframe = true
+                    if (keyframeWaitSince == 0L) keyframeWaitSince = System.currentTimeMillis()
                     _needsKeyframeFlow.value = true  // Signal caller to request IDR
+                    updateStats(null)
                 }
             }
         }
     }
 
     override fun detach() {
+        // Keep the codec alive across a transient nav-away.
+        //
+        // Releasing it here is what makes a two-second glance at another app cost
+        // a black screen for up to two minutes: the codec dies, the return path
+        // has to reconfigure from cached SPS/PPS, and the resulting stream is
+        // anchorless until the phone sends its next periodic IDR. Measured across
+        // the log archive, that arrives every 139s at the median (p90 173s, max
+        // 263s) — and we cannot ask for one, because requestKeyframe is advisory
+        // and gearhead ignores it.
+        //
+        // MediaCodec.setOutputSurface() exists precisely for this: hand the codec
+        // a new surface without tearing down the decode chain, so the P-frame
+        // chain stays valid and the picture resumes immediately. Only fall back
+        // to a full release if the codec refuses the swap.
+        if (codec != null) {
+            // Stop feeding it FIRST.
+            //
+            // Keeping the codec alive is only useful if it is still usable when
+            // we come back. Left running, the drain thread keeps queueing frames
+            // into a codec whose output surface has been destroyed, and every
+            // call throws IllegalStateException — thousands of them across a
+            // 17-second nav-away, after which setOutputSurface() is rejected
+            // because the codec is already in an error state. Measured:
+            //
+            //     01:12:39.022  Surface detached, codec kept alive
+            //     01:12:50…55   W Codec in bad state (IllegalStateException) xN
+            //     01:12:56.303  setOutputSurface rejected — reconfiguring codec
+            //
+            // Pausing input keeps it in a state the swap can actually accept.
+            inputPaused = true
+            Log.i(TAG, "Detaching surface — pausing input, keeping codec alive for a fast return")
+            DiagnosticLog.i("video", "Surface detached, codec kept alive (input paused)")
+            surface = null
+            surfaceWidth = 0
+            surfaceHeight = 0
+            return
+        }
         Log.i(TAG, "Detaching surface")
         releaseCodec()
         // Keep codecConfigData and cachedIdrFrame across detach. This path
@@ -190,6 +401,25 @@ class MediaCodecDecoder(
     }
 
     override fun onFrame(frame: VideoFrame) {
+        // While detached, keep the codec untouched so the surface swap can
+        // succeed on return. Frames arriving now are for a screen nobody can
+        // see; queueing them only throws and poisons the codec.
+        if (inputPaused) {
+            // Still cache config and the newest IDR — they are what lets the
+            // fallback reconfigure path work if the swap is refused.
+            val seedThresholdBytes = SeedIdrPolicy.thresholdBytes(detectedCodec, seedIdrThresholds)
+            if (frame.isKeyframe &&
+                (seedThresholdBytes == 0 || frame.data.size >= seedThresholdBytes)
+            ) {
+                cachedIdrFrame = frame
+            }
+            framesDropped.incrementAndGet()
+            // Keeps the elapsed-wait readout ticking once a second while nothing
+            // decodes — otherwise the progress text freezes at its first value.
+            updateDropStats()
+            return
+        }
+
         // Track video dimensions from frame headers
         if (frame.width > 0 && frame.height > 0) {
             pendingWidth = frame.width
@@ -245,6 +475,7 @@ class MediaCodecDecoder(
         Log.i(TAG, "Resuming decoder")
         _decoderState.value = DecoderState.IDLE
         receivedIdr = false
+        awaitingFreshIdr = false
         _needsKeyframe = true
         _needsKeyframeFlow.value = true
         codecConfigData?.let { config ->
@@ -296,6 +527,12 @@ class MediaCodecDecoder(
 
         codecConfigData = frame.data.copyOf()
         receivedIdr = false
+        awaitingFreshIdr = false
+        // #18: counters describe the CURRENT stream only.
+        pFramesSinceIdr.set(0)
+        lastRealIdrMs = 0L
+        realIdrCount = 0
+        subThresholdIdrCount = 0
         _needsKeyframe = true  // Request IDR after codec reconfigure
         _needsKeyframeFlow.value = true
 
@@ -361,8 +598,11 @@ class MediaCodecDecoder(
         // but suppress rendering for SEED_WARMUP_MS. After warmup, enough P-frame blocks
         // have accumulated that the picture is mostly complete. A real IDR (when it arrives
         // at the phone's natural GOP interval) will clean up any remaining artifacts.
-        if (frame.data.size < MIN_REAL_IDR_BYTES) {
-            Log.w(TAG, "Seed IDR detected (${frame.data.size} bytes < $MIN_REAL_IDR_BYTES) — silent decode for ${SEED_WARMUP_MS}ms before rendering")
+        val seedThresholdBytes = SeedIdrPolicy.thresholdBytes(detectedCodec, seedIdrThresholds)
+        if (seedThresholdBytes > 0 && frame.data.size < seedThresholdBytes) {
+            subThresholdIdrCount++
+            logIdrDiag("sub-threshold(seed-or-splash)", frame)
+            Log.w(TAG, "Seed IDR detected (${frame.data.size} bytes < $seedThresholdBytes for $detectedCodec) — silent decode for ${SEED_WARMUP_MS}ms before rendering")
             DiagnosticLog.w("video", "Seed IDR: ${frame.data.size}B, warmup ${SEED_WARMUP_MS}ms")
             queueFrame(frame)  // Feed to decoder — establishes reference for P-frames
             receivedIdr = true  // Allow P-frames to flow to decoder
@@ -378,11 +618,22 @@ class MediaCodecDecoder(
             return
         }
 
+        realIdrCount++
+        logIdrDiag("real", frame)
+        lastRealIdrMs = System.currentTimeMillis()
+        pFramesSinceIdr.set(0)
         Log.i(TAG, "IDR keyframe received: ${frame.data.size} bytes, renderGate: false->true")
         DiagnosticLog.i("video", "IDR received: ${frame.data.size}B, codecActive=${codec != null}, enabling render")
         receivedIdr = true
         _needsKeyframe = false
         _needsKeyframeFlow.value = false
+        // Fresh IDR from the phone re-anchors the reference chain — safe to
+        // resume feeding P-frames (clears the cached-IDR-replay guard).
+        if (awaitingFreshIdr) {
+            Log.i(TAG, "Fresh IDR arrived — clearing awaitingFreshIdr, P-frames will flow")
+            DiagnosticLog.i("video", "Fresh IDR cleared awaitingFreshIdr")
+            awaitingFreshIdr = false
+        }
         // Always keep the latest IDR cached — if the surface is destroyed (user
         // navigates away), we can replay it instantly when the surface returns
         // instead of requesting a fresh keyframe from the bridge and waiting.
@@ -393,6 +644,27 @@ class MediaCodecDecoder(
         // is decoded, producing green/blocky artifacts.
         queueFrame(frame)
         renderingEnabled = true
+
+        // Learn this phone's GOP cadence from what it actually does.
+        //
+        // We cannot request an IDR, so the only way to tell the user how long a
+        // frozen picture will last is to measure the interval and extrapolate.
+        val nowMs = System.currentTimeMillis()
+        if (lastRealIdrAtMs > 0) {
+            val interval = nowMs - lastRealIdrAtMs
+            // Ignore implausible gaps: sub-second duplicates, and anything past
+            // the observed ceiling (max seen across the archive was 263s), which
+            // usually means a reconnect happened in between rather than a GOP.
+            if (interval in 1_000..300_000) {
+                synchronized(idrIntervals) {
+                    idrIntervals.addLast(interval)
+                    while (idrIntervals.size > 8) idrIntervals.removeFirst()
+                }
+            }
+        }
+        lastRealIdrAtMs = nowMs
+        keyframeWaitSince = 0L
+
         updateStats(null)  // Immediately update waitingForKeyframe state for UI
     }
 
@@ -404,6 +676,36 @@ class MediaCodecDecoder(
             framesDropped.incrementAndGet()
             updateDropStats()
             return
+        }
+        if (awaitingFreshIdr) {
+            // After replaying a cached IDR on surface re-attach, we show a
+            // frozen-but-clean frame. P-frames arriving now reference content
+            // we never decoded (missed during backgrounding). Feeding them
+            // would produce progressively-worse blockiness. Drop until a
+            // fresh real IDR from the phone re-anchors the reference chain.
+            //
+            // Bounded, because nothing guarantees that IDR ever arrives. Our
+            // only way to ask is a VideoFocusIndication, which gearhead does not
+            // treat as a keyframe request — as our own log line says, it is a
+            // protocol no-op. On a static screen the phone may not emit an IDR
+            // for a very long time, and until it does this drops every frame
+            // while the stats still report healthy decoding. Observed in-vehicle
+            // as video and touch frozen while the app itself stayed responsive.
+            //
+            // Blockiness for a moment is a far better failure than an
+            // indefinitely frozen picture, so after the timeout we let P-frames
+            // through and let the stream repair itself on the next natural IDR.
+            val waitedMs = System.currentTimeMillis() - awaitingFreshIdrSince
+            if (waitedMs < AWAITING_IDR_TIMEOUT_MS) {
+                framesDropped.incrementAndGet()
+                updateDropStats()
+                return
+            }
+            Log.w(TAG, "No fresh IDR after ${waitedMs}ms — releasing the frame gate " +
+                    "rather than staying frozen")
+            DiagnosticLog.w("video", "No fresh IDR after ${waitedMs}ms — releasing the " +
+                    "frame gate; brief artifacts are preferable to a frozen picture")
+            awaitingFreshIdr = false
         }
         if (codec == null) {
             framesDropped.incrementAndGet()
@@ -425,6 +727,18 @@ class MediaCodecDecoder(
                 _needsKeyframe = false
                 _needsKeyframeFlow.value = false
             }
+        }
+        // #18: count P-frames between IDRs and periodically report. During a green
+        // window this distinguishes "P-frames flowing but never re-anchored to a
+        // real IDR" (expected on the 60s wireless GOP) from "encoder silent".
+        val pCount = pFramesSinceIdr.incrementAndGet()
+        if (isH265Stream() && pCount % 120L == 0L) {
+            val sinceIdr = if (lastRealIdrMs > 0) System.currentTimeMillis() - lastRealIdrMs else -1L
+            DiagnosticLog.i(
+                "video",
+                "H265-pflow p=$pCount msSinceRealIdr=$sinceIdr renderGate=$renderingEnabled " +
+                        "awaitingFreshIdr=$awaitingFreshIdr real=$realIdrCount sub=$subThresholdIdrCount"
+            )
         }
         queueFrame(frame)
     }
@@ -517,6 +831,24 @@ class MediaCodecDecoder(
             // (e.g. 1920x1080). Wrong dimensions cause green/corrupt first frames.
             val configWidth = if (videoWidth > 0) videoWidth else 1920
             val configHeight = if (videoHeight > 0) videoHeight else 1080
+            // #18 candidate (b): if the H.265 SPS fails to parse we silently fall
+            // back to 1920x1080 while the stream may actually be 1440p/4K — a
+            // classic green/corrupt-init source. Make that failure LOUD.
+            if (isH265Stream()) {
+                DiagnosticLog.i(
+                    "video",
+                    "H265-config spsParsed=${spsDims != null} spsDims=${spsDims?.first}x${spsDims?.second} " +
+                            "pending=${pendingWidth}x${pendingHeight} using=${configWidth}x${configHeight} " +
+                            "fallback=${spsDims == null} configBytes=${configData.size}"
+                )
+                if (spsDims == null) {
+                    DiagnosticLog.w(
+                        "video",
+                        "H265-config SPS PARSE FAILED — decoder init uses fallback " +
+                                "${configWidth}x${configHeight}; suspect #18 cause (b)"
+                    )
+                }
+            }
             Log.i(TAG, "Configuring codec with video dims: ${configWidth}x${configHeight} " +
                     "(parsed=${spsDims != null}, pending=${pendingWidth}x${pendingHeight}, surface: ${surfaceWidth}x${surfaceHeight})")
 
@@ -767,6 +1099,23 @@ class MediaCodecDecoder(
                             val format = mc.outputFormat
                             Log.i(TAG, "Output format changed: $format")
                             outputFormatReceived = true
+                            // #18 candidate (c): gearhead's HEVC encoder explicitly sets
+                            // color-standard=1 (BT.709) — teardown p000/iiw.java — while
+                            // its AVC encoder does not. We never set KEY_COLOR_STANDARD on
+                            // the decoder, so a decoder defaulting to BT.601 is itself a
+                            // green-tint mechanism. Dump what the decoder actually reports.
+                            if (isH265Stream()) {
+                                fun key(n: String): String = try {
+                                    if (format.containsKey(n)) format.getInteger(n).toString() else "unset"
+                                } catch (_: Throwable) { "n/a" }
+                                DiagnosticLog.i(
+                                    "video",
+                                    "H265-outfmt color-standard=${key("color-standard")} " +
+                                            "color-range=${key("color-range")} " +
+                                            "color-transfer=${key("color-transfer")} " +
+                                            "fmt=$format"
+                                )
+                            }
                             // Use crop rect for actual video dimensions (KEY_WIDTH includes padding)
                             val cropLeft = format.getInteger("crop-left", 0)
                             val cropRight = format.getInteger("crop-right", -1)
@@ -817,11 +1166,16 @@ class MediaCodecDecoder(
                 current.release()
             } catch (_: Exception) {}
             codecResetCount++
+            // Never leave input paused across a codec teardown: the flag only
+            // means "the current codec has no surface", and there is no current
+            // codec any more. Latching it would silently drop every frame.
+            inputPaused = false
             DiagnosticLog.i("video", "Codec released (reset #$codecResetCount), renderGate -> false")
             codec = null
             activeDecoderName = null
             receivedIdr = false
             renderingEnabled = false
+            awaitingFreshIdr = false
             seedIdrTimeMs = 0
             lastQueuedPtsMs = -1
             consecutiveDrops = 0
@@ -893,6 +1247,9 @@ class MediaCodecDecoder(
             codecResets = codecResetCount,
             bitrateKbps = currentBitrateKbps,
             waitingForKeyframe = _needsKeyframe,
+            waitingForKeyframeMs = if (_needsKeyframe && keyframeWaitSince > 0)
+                System.currentTimeMillis() - keyframeWaitSince else 0L,
+            estimatedKeyframePeriodMs = estimatedIdrPeriodMs ?: 0L,
         )
     }
 }

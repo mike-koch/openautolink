@@ -1,6 +1,9 @@
 package com.openautolink.companion.connection
 
 import com.openautolink.companion.diagnostics.CompanionLog
+import com.openautolink.companion.diagnostics.PhoneWppDiagnostics
+import com.openautolink.companion.diagnostics.PhoneWppStage
+import com.openautolink.companion.service.TcpAdvertiser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +32,17 @@ class AaProxy(
 ) {
     interface Listener {
         fun onConnected()
-        fun onDisconnected()
+        /**
+         * The bridge ended. [unexpected] is true when a live AA<->Car bridge
+         * broke on its own (gearhead closed its localhost socket, or a
+         * read/write failed) while the proxy was still running — i.e. NOT an
+         * intentional [stop]. The car TCP socket is then left half-open (no
+         * FIN/RST reaches the car because the WiFi L2 link is still up), so the
+         * car sits frozen until its ~9s ping-timeout. The handler should treat
+         * an unexpected break as a recovery trigger (close the car socket so the
+         * car gets a clean reset + reconnects, and relaunch AA).
+         */
+        fun onDisconnected(unexpected: Boolean)
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -48,26 +61,86 @@ class AaProxy(
     private val activeBridges = AtomicInteger(0)
     private var bridgeUsed = false
 
-    /** Returns true if at least one AA bridge is active (AA connected and streaming). */
-    fun hasActiveBridge(): Boolean = activeBridges.get() > 0
+    /**
+     * Bridges that are actually PUMPING (car socket acquired, both pipes wired up).
+     *
+     * Deliberately distinct from [activeBridges], which is incremented the instant the
+     * bridge coroutine starts — including while it is parked in [awaitPendingCarSocket]
+     * waiting for the car. Reporting "active" during that wait made
+     * TcpAdvertiser.handleCarConnection() skip its socket-swap path and instead
+     * stop() the proxy and re-listen on a NEW socket, tearing the socket out from under
+     * the AA reader that was already attached (gearhead: "ReaderThread: end of stream
+     * received, dataReceived=false" -> FRAMER_READ_END_OF_STREAM_NO_DATA ->
+     * PROTOCOL_IO_ERROR(3)/READER_CLOSE(52)). Observed 2026-07-25.
+     */
+    private val pumpingBridges = AtomicInteger(0)
+
+    /** True only when a bridge is genuinely relaying bytes. */
+    fun hasActiveBridge(): Boolean = pumpingBridges.get() > 0
+
+    /** True if a bridge coroutine exists at all, including one awaiting a car socket. */
+    fun hasPendingBridge(): Boolean = activeBridges.get() > 0
 
     @Volatile private var pendingCarSocket: Socket? = null
 
     /**
+     * Set when the car announces it is shutting down, cleared on a fresh dial.
+     *
+     * Distinguishes "the car is powering off" from "the link glitched". The two
+     * look identical at the socket level until something times out, and the
+     * recovery for each is the opposite: a glitch wants the car socket kept for
+     * reuse, a shutdown wants everything dropped so the next ignition starts
+     * clean on a new subnet and a new phone address.
+     */
+    @Volatile private var carGoneForGood: Boolean = false
+
+    /**
+     * The car is powering down. Drop the bridge and hold nothing over.
+     */
+    fun onCarShutdown() {
+        carGoneForGood = true
+        CompanionLog.i(TAG, "Car signalled shutdown — releasing the bridge")
+        runCatching { pendingCarSocket?.close() }
+        pendingCarSocket = null
+        // Retire any pre-warm waiter: Android Auto is about to disconnect anyway
+        // and a waiter left counting down would swallow the next attach.
+        waitGeneration.incrementAndGet()
+    }
+
+    /**
+     * Ticket counter for pre-warm waiters, so a newer AA connection can retire an
+     * older one rather than racing it.
+     */
+    private val waitGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
      * Replace the car-side socket used for the next bridge session.
-     * Safe to call while waiting for AA to connect (no active bridge).
-     * If a bridge is already active this is a no-op — the active session
-     * owns its socket until it completes.
+     *
+     * Safe while waiting for AA to connect, and also while a pre-warm bridge is parked
+     * in [awaitPendingCarSocket] — that is how the car socket reaches a bridge AA
+     * attached to first. A no-op while a bridge is actively PUMPING, since the live
+     * session owns its socket until it completes.
      */
     fun updateCarSocket(newCarSocket: Socket) {
-        if (activeBridges.get() > 0) return  // active bridge owns its socket
+        if (pumpingBridges.get() > 0) return  // live bridge owns its socket
         pendingCarSocket = newCarSocket
         CompanionLog.d(TAG, "Car socket updated (pending AA connect)")
     }
 
-    /** Start the proxy server. Returns the localhost port AA should connect to. */
+    /**
+     * True only while the local server socket is genuinely accepting.
+     *
+     * [localPort] alone is not enough: the proxy object is deliberately kept
+     * after stop() so it can be reused, so its port keeps reporting a value long
+     * after the socket has closed. Advertising that port to Android Auto sends
+     * the phone to a closed socket and the connection fails silently.
+     */
+    val isAccepting: Boolean
+        get() = isRunning && serverSocket?.isClosed == false
+
+    /** Start the proxy server. Returns the stable localhost port AA connects to. */
     fun start(): Int {
-        val server = ServerSocket(0)
+        val server = WppProxySocketBinder.bind()
         serverSocket = server
         isRunning = true
 
@@ -79,6 +152,7 @@ class AaProxy(
             try {
                 while (isRunning) {
                     val aaSocket = server.accept()
+                    PhoneWppDiagnostics.record(PhoneWppStage.AA_SOCKET)
                     CompanionLog.i(TAG, "Android Auto connected to proxy")
                     launchBridge(aaSocket)
                 }
@@ -95,9 +169,10 @@ class AaProxy(
     private fun launchBridge(aaSocket: Socket) {
         scope.launch {
             var carSocket: Socket? = null
+            var counted = false
+            var bridgeAttemptId: Long? = null
             try {
                 activeBridges.incrementAndGet()
-                listener?.onConnected()
 
                 // Use the most-recently-updated car socket (from a reconnect
                 // while waiting for AA), falling back to the original socket.
@@ -106,6 +181,12 @@ class AaProxy(
                 // came up before the car ignition's WiFi finished), no socket
                 // exists yet — wait briefly for one to arrive via
                 // updateCarSocket() rather than failing immediately.
+                //
+                // pumpingBridges is deliberately NOT incremented until the car
+                // socket is in hand: while parked below this proxy must still
+                // report "not active" so an arriving car socket is swapped in
+                // here instead of causing TcpAdvertiser to stop() us and rebind
+                // a fresh socket (which would EOF the AA reader attached above).
                 carSocket = pendingCarSocket?.also { pendingCarSocket = null }
                     ?: preConnectedSocket
                     ?: awaitPendingCarSocket(PREWARM_CAR_WAIT_MS)
@@ -113,13 +194,17 @@ class AaProxy(
                         "No car socket within ${PREWARM_CAR_WAIT_MS}ms — AA connected but no car ready"
                     )
                 activeCarSocket = carSocket
-
-                CompanionLog.i(TAG, "Bridge established: AA <-> Car")
+                pumpingBridges.incrementAndGet()
+                counted = true
 
                 val aaIn = aaSocket.getInputStream()
                 val aaOut = aaSocket.getOutputStream()
                 val carIn = carSocket.getInputStream()
                 val carOut = carSocket.getOutputStream()
+
+                CompanionLog.i(TAG, "Bridge established: AA <-> Car")
+                listener?.onConnected()
+                bridgeAttemptId = PhoneWppDiagnostics.bridgeEstablished()
 
                 val job1 = launch { pump(aaIn, carOut, "AA->Car") }
                 val job2 = launch { pump(carIn, aaOut, "Car->AA") }
@@ -127,12 +212,50 @@ class AaProxy(
             } catch (e: Exception) {
                 CompanionLog.e(TAG, "Bridge error: ${e.message}")
             } finally {
-                CompanionLog.i(TAG, "Bridge closed")
+                // "Unexpected" = the bridge ended while we were still running
+                // (gearhead dropped its socket / a pump read or write failed),
+                // as opposed to an intentional stop() which flips isRunning
+                // false first. Only an unexpected break should trigger the
+                // car-socket-reset + AA relaunch recovery on the handler side.
+                val unexpected = isRunning
+                CompanionLog.i(TAG, "Bridge closed (unexpected=$unexpected)")
                 activeCarSocket = null
+                if (counted) {
+                    PhoneWppDiagnostics.bridgeClosed(bridgeAttemptId)
+                    pumpingBridges.decrementAndGet()
+                }
                 runCatching { aaSocket.close() }
                 // Don't close carSocket here — let the TcpAdvertiser manage it via cleanup()
+                //
+                // CRITICAL (this is what broke v0.1.368): the car socket is taken out of
+                // pendingCarSocket destructively above. If this bridge never actually
+                // pumped — AA attached, took the socket, then went away before/while the
+                // bridge was set up — the socket must go BACK into the pool. Otherwise the
+                // proxy survives (correctly) but every LATER AA attach finds no car socket,
+                // parks for PREWARM_CAR_WAIT_MS and dies with "No car socket within 30000ms",
+                // repeating forever. That livelock is why v0.1.368 shipped a phone that
+                // never streamed and had to be reverted in v0.1.369.
+                //
+                // Only recycle a socket that is still usable, and only when no other bridge
+                // is pumping (which would own it).
+                if (isRunning && pumpingBridges.get() == 0 && !carGoneForGood) {
+                    carSocket?.takeIf { !it.isClosed && it.isConnected }?.let {
+                        pendingCarSocket = it
+                        CompanionLog.i(TAG, "Car socket still live — returned to pool for next AA attach")
+                    }
+                } else if (carGoneForGood) {
+                    // The car said goodbye. A TCP socket to a head unit that is
+                    // powering down still reports connected — nothing has sent a
+                    // FIN yet — so pooling it hands the next Android Auto attach
+                    // a socket to a car that no longer exists, and the bridge
+                    // sits there until something times out.
+                    runCatching { carSocket?.close() }
+                    pendingCarSocket = null
+                    CompanionLog.i(TAG, "Car has shut down — dropping its socket " +
+                            "instead of pooling it for reuse")
+                }
                 if (activeBridges.decrementAndGet() <= 0) {
-                    listener?.onDisconnected()
+                    listener?.onDisconnected(unexpected)
                 }
             }
         }
@@ -146,8 +269,21 @@ class AaProxy(
      */
     private suspend fun awaitPendingCarSocket(timeoutMs: Long): Socket? {
         val deadline = System.currentTimeMillis() + timeoutMs
+        // Each waiter takes a ticket. A newer AA connection supersedes older
+        // waiters immediately instead of leaving them to expire underneath it.
+        //
+        // Without this, toggling Bluetooth is unrecoverable: every reconnect fires
+        // "Launching AA" into a proxy that already has a waiter counting down, so
+        // the new AA connection is torn down when the OLD timer expires. That is
+        // the state where the phone says "waiting for car" and never recovers,
+        // however many times you reconnect.
+        val ticket = waitGeneration.incrementAndGet()
         CompanionLog.i(TAG, "AA connected first (pre-warm) — waiting up to ${timeoutMs}ms for car")
         while (System.currentTimeMillis() < deadline && isRunning) {
+            if (waitGeneration.get() != ticket) {
+                CompanionLog.i(TAG, "Newer AA connection arrived — abandoning this wait")
+                return null
+            }
             val s = pendingCarSocket
             if (s != null) {
                 pendingCarSocket = null

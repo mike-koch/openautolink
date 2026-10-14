@@ -10,7 +10,6 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -30,9 +29,10 @@
     <uses-permission android:name="androidx.car.app.NAVIGATION_TEMPLATES" />
     <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
 
-    <!-- Car permissions for VHAL property monitoring.
-         Only properties confirmed available on 2024 Blazer EV are used.
-         Signature-level on production GM; grantable via adb on non-Play Store emulators. -->
+    <!-- Car permissions for VHAL property monitoring; HAL exposure varies by vehicle.
+         Inspected Android 14 / GM firmware: CAR_ENERGY and CAR_SPEED are dangerous;
+         CAR_INFO and the powertrain/environment/ports/display-unit permissions are normal.
+         Returning from system Settings reconciles grants without restarting the process. -->
     <uses-permission android:name="android.car.permission.CAR_SPEED" />
     <uses-permission android:name="android.car.permission.CAR_ENERGY" />
     <uses-permission android:name="android.car.permission.CAR_POWERTRAIN" />
@@ -40,6 +40,12 @@
     <uses-permission android:name="android.car.permission.CAR_INFO" />
     <uses-permission android:name="android.car.permission.CAR_ENERGY_PORTS" />
     <uses-permission android:name="android.car.permission.READ_CAR_DISPLAY_UNITS" />
+    <!-- Optional privileged/signature permissions on inspected GM firmware, not ordinary
+         runtime grants for a Play app. Denied or unsupported properties degrade gracefully:
+         mileage -> odometer, tires -> tire pressure, dynamics -> ABS / traction state. -->
+    <uses-permission android:name="android.car.permission.CAR_MILEAGE" />
+    <uses-permission android:name="android.car.permission.CAR_TIRES" />
+    <uses-permission android:name="android.car.permission.CAR_DYNAMICS_STATE" />
 
     <uses-feature
         android:name="android.hardware.type.automotive"
@@ -140,10 +146,10 @@
             android:name="com.android.automotive.application.DISTRACTION_OPTIMIZED"
             android:value="true" />
 
-        <!-- Debug: change settings via ADB broadcast without rebuild -->
+        <!-- ADB control receiver is private in release; debug manifest overrides exported=true. -->
         <receiver
             android:name=".diagnostics.SettingsReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="com.openautolink.app.SET_PREF" />
                 <action android:name="com.openautolink.app.RECONNECT" />
@@ -164,6 +170,20 @@
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/usb_device_filter" />
         </activity>
+
+        <service
+            android:name=".carplay.CarPlaySessionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name="com.openautolink.carplaylab.usb.OalUsbCarPlayVpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
 
         <!-- Media source for AAOS system UI, cluster, and steering wheel controls -->
         <service

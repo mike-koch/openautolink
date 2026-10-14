@@ -1,335 +1,318 @@
 <p align="center">
   <img src="assets/play_store_512.png" alt="OpenAutoLink" width="128">
+  <br><br>
+  <a href="https://buymeacoffee.com/mossyhub">
+    <img src="https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Support%20OpenAutoLink-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=000000" alt="Buy Me a Coffee" width="280">
+  </a>
 </p>
 
-# OpenAutoLink
+# OpenAutoLink — Android Auto & Apple CarPlay
 
-> Wireless Android Auto for AAOS head units. No extra hardware.
->
-> **⚠️ Under active development.** Core car connections and AA functionality are working. See [Known Issues](#known-issues) for current limitations.
+> Bring Android Auto and Apple CarPlay to Android Automotive OS head units.<br>
+> Phone projection on the car's existing screen. No SBC, dongle, or additional projection hardware.
+
+OpenAutoLink runs on the vehicle's **Android Automotive OS (AAOS)** head unit. Android Automotive is the car's operating system; **Android Auto and Apple CarPlay are the phone-projection experiences** that OAL receives. OAL does not replace the car's operating system.
+
+Android Auto and CarPlay share one app, with independent connection settings. **USB CarPlay is supported alongside wireless and USB Android Auto.** Wireless CarPlay remains available for development but is not working in the maintainer's vehicle.
+
+[Releases](https://github.com/mossyhub/openautolink/releases/latest) · [Installation](#installation) · [Android Auto setup](#android-auto-setup) · [CarPlay setup](#carplay-setup) · [Compatibility](docs/compatibility.md) · [Troubleshooting](docs/troubleshooting.md) · [XDA discussion](https://xdaforums.com/t/open-source-openautolink-wireless-android-auto-bridge-for-aaos-gm-evs.4785192/)
 
 [![CI](https://github.com/mossyhub/openautolink/actions/workflows/ci.yml/badge.svg)](https://github.com/mossyhub/openautolink/actions/workflows/ci.yml)
 [![Release](https://github.com/mossyhub/openautolink/actions/workflows/release-apk.yml/badge.svg)](https://github.com/mossyhub/openautolink/releases/latest)
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-yellow?logo=buymeacoffee&logoColor=white)](https://buymeacoffee.com/mossyhub)
 
-OpenAutoLink runs the full Android Auto protocol stack natively on an AAOS head unit using the [aasdk](https://github.com/opencardev/aasdk) C++ library via JNI. No SBC, no USB adapter, no extra hardware — the car and phone talk directly over WiFi.
+> [!IMPORTANT]
+> **Locked GM production vehicles require Google Play delivery.** They do not permit ADB installation or APK sideloading. **New tester intake is temporarily paused: the current internal tests are full, and wider Community distribution is not ready.** [Request membership in the OpenAutoLink Google Group](https://groups.google.com/g/openautolink-testers) using the Google account signed into the vehicle's Play Store to join the **waitlist**, then wait for the maintainer's readiness announcement. Group approval is **not** an instruction to opt into Play or install now. See the [waitlist details below](#car-app-on-a-locked-gm-vehicle). Independent Play publishing is also available.
+
+## Choose your phone and connection
+
+| Phone / mode | Connection | Companion needed? | Notes |
+|---|---|---|---|
+| Android Auto, wireless | Bluetooth + car Wi-Fi (WPP) | **Yes**, for GM wireless | Use WPP for Android Auto 17.4+ |
+| Android Auto, USB | USB cable | **No** | GM requests USB permission on each connection |
+| CarPlay, USB | USB cable; iPhone unpaired from vehicle Bluetooth | **No iPhone companion** | Music and calls use USB; data-capable port/cable, authentication identity and USB/VPN consent required |
+| CarPlay, wireless | Bluetooth + Wi-Fi | **No iPhone companion** | Available for development; not working in the maintainer's vehicle |
+| CarPlay, shared Wi-Fi | Existing Wi-Fi network | **No iPhone companion** | Advanced wireless network configuration; not a USB requirement |
+
+Check the notes for your installed build: internal Play builds can include changes not yet published in [GitHub Releases](https://github.com/mossyhub/openautolink/releases/latest). USB hot-plug handoff is implemented, but current vehicle validation is still pending.
+
+## What OAL provides
+
+### Shared application
+
+- One car app for Android Auto and CarPlay.
+- Draggable Settings/Stats controls and **Save & Reconnect**.
+- Configurable display layout, safe areas and video sizing for wide AAOS screens.
+- Built-in diagnostics, optional log upload and network/vehicle inspection tools.
+- Separate Android Auto and CarPlay settings; one phone projects at a time.
+- Temporary USB hot-plug: when a phone arrives during active or connecting projection, choose **Switch** or **Stay here** without changing either protocol's saved connection mode.
+
+### Android Auto
+
+- **Wireless WPP and direct USB**, without additional projection hardware.
+- **EV data in Google Maps**: vehicle battery, range, charge-port data and a configurable energy model. See [EV range estimates](docs/ev-range.md).
+- **Instrument-cluster navigation and media metadata** on supported vehicles. Navigation-app support varies.
+- **Phone calls**, microphone, steering-wheel controls and ignition reconnects.
+- **H.264, H.265 and VP9 video**, with manual 1440p (2560×1440) and 4K (3840×2160) tiers and portrait equivalents, subject to phone/decoder support.
+- **Automatic video sizing prefers 1440p** where supported; 4K can be selected manually.
+
+### CarPlay
+
+- No iPhone companion app or additional projection hardware.
+- **USB projection**, with wireless connection retained separately for development.
+- **Video, touch, music and phone calls over USB**. Incoming and outgoing calls were confirmed on the maintainer's Blazer EV without vehicle Bluetooth. [Leave the iPhone unpaired from vehicle Bluetooth](#usb-1) to avoid repeated music pauses.
+- **Multi-touch gestures**, including map pinch-to-zoom.
+- **Adjustable video quality, Fit to window and safe-control calibration** for wide or curved screens.
+- **Music information and artwork on supported vehicle displays**. Cluster route guidance is still being refined.
+- Night-mode and vehicle-data integration.
+
+## Installation
+
+### Car app on a locked GM vehicle
+
+**For new testers: join the temporary Google Group waitlist, not an active installation flow.** Current internal tests are full and new tester intake is paused while the maintainer works out wider distribution.
+
+1. On a **computer**, sign into the **same Google account used by the vehicle's Play Store**. Open the [OpenAutoLink testers Google Group](https://groups.google.com/g/openautolink-testers) and **request membership**.
+2. **Wait for the maintainer to announce that wider distribution is ready.** Even if group membership is approved, **do not attempt Community Play opt-in or installation yet**. Membership is a waitlist place, not Play access or a guaranteed installation date.
+
+The Community release (`com.openautolink.app`, version code 522) and Automotive form-factor opt-in have been submitted to Google Play, but **are not approved yet**. Community installation on a vehicle has **not been verified**. The maintainer hopes to have wider distribution sorted out in **about a week**, but this is an estimate, not a promise; Google's review and availability timing are outside the maintainer's control. Installation instructions will be announced when the route is ready.
+
+**No DM or separate email collection is required to request group membership.** Do not post your account email publicly. Check the Google Group's description and welcome panel for current guidance; a separate custom welcome email is not guaranteed.
+
+**Existing original-app and capacity-clone internal testers:** keep your current working installation and testing program, and continue updating that existing app through Google Play. **Do not uninstall, switch packages or migrate now.** The waitlist does not change your current enrollment. For installations and updates, the car itself needs internet-connected Wi-Fi or its data service; [an OnStar data plan is not required](#car-internet-no-onstar-data-plan-required).
+
+**Independent publishing:** use the [one-command personal AAB builder](docs/build-aab.md) and [GM installation guide](docs/install-gm.md). Preserve the builder's signing/state directory: later Play updates must use the same application ID and signing key.
+
+The car APK on [GitHub Releases](https://github.com/mossyhub/openautolink/releases/latest) is for AAOS systems/emulators that permit APK installation. **It cannot be sideloaded onto a locked GM production head unit.**
+
+### Car internet: no OnStar data plan required
+
+**You do not need an OnStar data subscription to install or use OAL.** Without a vehicle data plan, connect **the car itself** to a Wi-Fi network with working internet, such as your home Wi-Fi, to download OAL through Google Play. A local car hotspot used for wireless Android Auto is not, by itself, an internet connection for the car.
+
+**Connect your car to internet-connected Wi-Fi regularly**, even after installation. Google Play needs internet access to download updates for the car's apps—including OAL as new versions are released. Leave the car online long enough for downloads, and check the vehicle's Play Store for pending updates; update timing depends on its settings and vehicle software. This is useful routine maintenance for any connected car, not an OAL-only requirement.
+
+OAL's phone-projection connection does not require a paid OnStar data plan. Online navigation, music and other phone-app services still need their own internet connection, normally your phone's mobile data.
+
+### Android phone
+
+For wireless Android Auto, install `openautolink-companion-vX.Y.Z.apk` from the matching [release](https://github.com/mossyhub/openautolink/releases/latest), grant its requested permissions, and configure the paired car. USB Android Auto does not need the companion.
+
+### iPhone
+
+No OAL iPhone companion is required. For **USB**, connect a data-capable cable and **leave the iPhone unpaired from vehicle Bluetooth** to avoid GM Bluetooth competing with CarPlay and constantly pausing media. Music and calls work over USB; car Wi-Fi fields are not required for wired startup. For **wireless**, pair through the **car's system Bluetooth settings** and configure the wireless fields below. USB Trust approval is separate from Bluetooth pairing; maintainer Play builds include the required authentication files.
+
+### Other AAOS systems
+
+Install the car APK only if the platform permits it. Bluetooth, networking, audio and vehicle integration vary by platform. **Polestar and other non-GM AAOS owners are wanted for testing**, especially vehicles without built-in phone projection.
+
+## Android Auto setup
+
+### Current wireless path: WPP
+
+For Android Auto 17.4 or newer:
+
+1. Install matching current car and companion releases; enable the car's Wi-Fi access point.
+2. In **OAL → Settings → Connection → Android Auto connection**, select **Wireless** (WPP).
+3. Enter the AP SSID, password and BSSID, and select the interface serving that AP. The companion can [send SSID/BSSID over Bluetooth](docs/wireless-wpp.md#send-ssidbssid-from-the-phone-instead-of-typing-them).
+4. For the WPP migration, pair the phone to the car again after updating. Keep Bluetooth **Phone calls** enabled; **Media audio** may be disabled.
+5. Remove any old **Car WiFi** entry in the companion so it does not compete with Android Auto for the radio.
+6. Select the car under companion **Auto-Start → Select Devices**, then save and reconnect.
+
+**The companion is required for wireless Android Auto.** GM chooses which nearby paired phone connects first. See the [WPP guide](docs/wireless-wpp.md) for detailed setup and migration instructions.
+
+### USB
+
+Select **USB** under **Android Auto connection** for normal wired use, then connect a data-capable cable. No companion is needed. GM asks for USB permission on every connection even when **Always allow** is selected. You can also leave normal AA mode set to Wireless and use the temporary USB switch below.
+
+### Temporary USB switch between phones
+
+For example, keep **Android Auto connection → Wireless** and **CarPlay connection → USB**. Both phone protocols are available in the same app; using CarPlay does not disable wireless Android Auto or change its saved mode.
+
+- Plug in an Android phone or iPhone while projection is connected or connecting. OAL offers **Switch / Stay here** before starting USB setup or stopping the current projection.
+- **Stay here** (or dismissing the prompt) leaves the current projection alone. Replug the phone to offer it again.
+- **Switch** attempts to stop the current receiver, then starts the attached phone over USB. Accept the applicable system permission/Trust prompts.
+- The selection lasts for that cable connection only. Unplugging returns OAL to its saved normal connection policy; it does not rewrite either mode. Wireless reconnection still depends on the phone and vehicle.
+- If stopping the old projection fails, use **Retry USB** or **Dismiss**. Dismiss hides the guidance; it does not bypass an incomplete shutdown.
+
+This handoff is implemented for both phone protocols; successful end-to-end switching in the vehicle is still being validated.
+
+### Android Auto video quality
+
+If text or maps look soft, try **1440p** as the recommended manual quality setting: in **OAL → Settings → Video → Android Auto**, turn **Auto (Recommended)** off so it reads **Manual**, select **Video Codec → H.265 / HEVC**, then **AA Resolution → 1440p (2560×1440)** and tap **Save & Reconnect**. Keep **GAL / PDK protocol version → 6.0** for the verified modern HEVC path.
+
+**4K (3840×2160)** is an optional higher-detail setting if your phone and head-unit decoder support it. It costs more bandwidth and processing; return to 1440p if it stutters or fails to connect. Auto does not guarantee a particular negotiated resolution, and a blurry image alone does not prove the stream is 1080p. These codec controls apply to Android Auto, not CarPlay.
+
+## CarPlay setup
+
+Keep the vehicle parked while configuring. Disconnect the iPhone from any other OAL receiver before connecting it to the car.
+
+### Common prerequisites
+
+1. Install a current OAL build with a valid accessory authentication identity. Maintainer Play builds provide the identity; public GitHub APKs and source builds require your own compatible files. See the [authentication/build policy](docs/carplay-private-mfi-assets.md).
+2. Use **USB** under **OAL → Settings → Connection → CarPlay → CarPlay connection** for wired projection. Wireless remains a development option; CarPlay and Android Auto connection modes are independent.
+3. Apply any changes with **Save & Reconnect**. Keep file logging enabled for testing and upload results, including failed attempts.
+
+If you previously turned off iPhone projection, OAL retains that choice. Only in that case, turn **Enable iPhone projection** back on in the same settings page and save. There is no separate enablement step for normal setup.
+
+### USB
+
+1. **Do not pair the iPhone to the vehicle's Bluetooth for USB CarPlay.** If it is already paired, forget/remove the pairing so it does not reconnect. With the iPhone connected to vehicle Bluetooth, GM's native Bluetooth playback control competes with CarPlay and music can constantly pause after pressing Play.
+2. Select **CarPlay connection → USB** and save.
+3. Connect the iPhone to a data-capable head-unit USB port with a data-capable cable. If another projection is active, choose **Switch** to attempt temporary USB takeover.
+4. Accept Android USB access and OAL's local VPN consent when requested. If the iPhone asks to trust the connection, unlock it and approve **Trust** on the iPhone itself.
+
+**Music and calls work over USB without vehicle Bluetooth.** The maintainer confirmed music playback plus both outgoing and incoming CarPlay calls on the 2024 Chevrolet Blazer EV with the iPhone disconnected from vehicle Bluetooth. This is a setup correction, not a requirement to turn off the car's entire Bluetooth adapter. **Do not apply it to wireless Android Auto:** keep that Android phone's required Bluetooth pairing and **Phone calls** profile enabled.
+
+USB CarPlay does not require Bluetooth pairing or Wi-Fi setup. The VPN permission is used locally for the USB connection—not an Internet VPN service. Another active VPN can conflict. USB access and permission support vary by head unit.
+
+### Wireless CarPlay
+
+Wireless CarPlay is still in development and is not working in the maintainer's vehicle. Use USB for now. Advanced wireless configuration is covered in the [network guide](docs/carplay-network-contract.md).
+
+### Video and display
+
+- New CarPlay settings default to **Automatic** resolution targeting a decoder-qualified **1440p-class** image and **Codec → Automatic (H.264 + qualified HEVC)**, with qualified lower-detail fallbacks. Saved video choices are retained. If you choose manual settings, open **OAL → Settings → Video → CarPlay**, select **Manual** under **Resolution / detail**, then choose **1440p** (recommended) or try **4K** if supported. **Fit to window (standard detail tiers)** keeps the selected detail tier at the available window aspect without stretching; custom resolutions retain their chosen aspect ratio. Tap **Save & Reconnect** to apply.
+- **Codec → Automatic (H.264 + qualified HEVC)** is the default for new CarPlay settings. If you choose manual video settings, we recommend this codec setting with **1440p** for the best balance of detail and performance. It offers HEVC only when the exact size/rate qualifies and retains H.264; it does **not** force the iPhone to use HEVC or change your resolution. Existing saved H.264 choices are preserved, so existing testers should select Automatic explicitly. If connection fails, select **H.264** and **Save & Reconnect**. 4K adds bandwidth and processing demand; return to 1440p if it stutters. Blurry video alone does not establish the negotiated resolution.
+- **For CarPlay on curved screens, we recommend Display → System UI Visible.** OAL starts in fullscreen mode by default, but CarPlay controls can be clipped by the physical screen curves in fullscreen.
+- In **Display → Calibrate safe controls**, adjust the safe rectangle to inset CarPlay controls as far from the edges as you prefer. This is manual adjustment, not automatic curve detection; without suitable insets, fullscreen can cut off parts of the UI. Confirm the calibration, then **Save & Reconnect**.
+- If you prefer fullscreen, **swipe down from the top edge of the screen to reveal the GM navigation bar** when you need the vehicle's system controls. This does not replace safe-control calibration.
+- Available resolutions and frame rates depend on the phone and head unit. A frame-rate setting is a limit, not a guarantee. Safe-area calibration and system-bars-visible layouts still need broader vehicle testing.
+
+### Authentication and source builds
+
+Maintainer Play builds include the CarPlay authentication files. Public GitHub APKs and source builds omit them and require your own compatible files. OAL is **not an Apple-certified CarPlay product**. Never publish authentication files or signing keys. See the [authentication and build policy](docs/carplay-private-mfi-assets.md) for requirements, provenance and redistribution limitations.
+
+## Adjust text, icons and UI size
+
+Configure these while parked in **OAL → Settings → Display**. Android Auto and CarPlay have separate scaling controls; changing one does not change the other. Select **Save & Reconnect** after adjusting them to apply the settings to the next projection session.
+
+### Android Auto — DPI scaling
+
+Under **Android Auto → AA Display Density (DPI)**:
+
+- Leave **Auto DPI** on for sizing based on the available projection area and the head unit's display density. It accounts for fullscreen versus system-UI-visible layouts and the negotiated video size.
+- For manual control, turn **Auto DPI** off. If **Layout Width Target** is shown, select **Off** too so it does not override the DPI slider.
+- Adjust **DPI**: **lower DPI** gives smaller text/icons and more content; **higher DPI** gives larger text/icons and less content at the same video resolution. DPI can also change Android Auto's card and panel layout.
+- With automatic video negotiation, **Layout Width Target** offers **Compact**, **Normal** and **Wide** presets to keep a consistent logical layout width across resolution tiers. This is an alternative to choosing a fixed manual DPI.
+
+### CarPlay — UI scaling
+
+Under **CarPlay → CarPlay UI scale**:
+
+- Leave **Auto sizing** on to estimate UI scale from the next session's projection area and available display measurements. If that estimate does not suit your screen, use manual sizing.
+- Turn **Auto sizing** off to unlock **Manual UI size**.
+- Move the slider **left toward Smaller UI** for smaller text/icons and more content, or **right toward Larger UI** for larger text/icons and less content.
+- The physical-width value in the help text is CarPlay calibration metadata, **not Android Auto DPI**. Use the slider's Smaller/Larger labels rather than copying an AA DPI value.
+
+**UI scale is not video resolution.** Use **Video** settings for image detail and **Fit to window** for CarPlay's standard-tier canvas fit. Use **Display → Calibrate safe controls** to move CarPlay controls away from curved screen edges; changing UI size does not replace safe-area calibration. Neither protocol's scaling control changes the vehicle's native apps or OAL's own settings UI.
+
+## Keep incoming and active calls in Android Auto or CarPlay on GM
+
+For **USB CarPlay**, leave the iPhone unpaired from vehicle Bluetooth: incoming and outgoing calls work over USB, and avoiding the Bluetooth connection prevents repeated music pauses. The native Bluetooth Phone-app settings below are not required for that Bluetooth-free CarPlay setup.
+
+For **Android Auto**, or when managing native GM call-screen behavior, use these vehicle settings to stop GM's native Phone app from covering the projected incoming-call and in-call controls on the center display:
+
+1. Open the vehicle's native **Phone** app.
+2. Tap the **Settings** gear.
+3. Turn **Active Call** **OFF** (“Show active call view when answering call”).
+4. Turn **Privacy** **ON** (“Only show call alerts in cluster”).
+
+Incoming-call alerts stay in the instrument cluster, and the native active-call screen no longer takes over the center display. Answer and manage calls from Android Auto or CarPlay instead.
+
+These are **Phone-app display settings**, not Bluetooth profile settings. For **Android Auto**, leave the paired phone's Bluetooth **Phone calls** profile **enabled**: the vehicle's hands-free system carries microphone and speaker audio, and disabling it can also break wireless WPP startup. See [Phone calls](docs/phone-calls.md) for Android Auto audio routing, verification and troubleshooting.
+
+## Vehicle compatibility
+
+Android Auto community reports are linked below. Compatibility varies with vehicle software, phone and connection mode.
+
+| Vehicle | AAOS | Android Auto reports |
+|---|---:|---|
+| 2024 Chevrolet Blazer EV | 12L | Maintainer daily driver |
+| 2025–2026 Chevrolet Equinox EV | 14 reported | [Successful owner report](https://xdaforums.com/t/open-source-openautolink-wireless-android-auto-bridge-for-aaos-gm-evs.4785192/post-90708465), alongside earlier build/setup issue reports |
+| 2027 Chevrolet Bolt | — | [Independent demonstration](https://www.youtube.com/watch?v=xEYOxJroplQ) and [owner report](https://www.chevybolt.org/threads/openautolink-the-cheapest-way-to-get-andriod-auto-on-the-27-bolt.63027/) |
+| Other GM AAOS EVs | Varies | Additional owner reports welcome |
+| Non-GM AAOS | Varies | Additional owner reports welcome; platform integration varies |
+
+See [compatibility notes](docs/compatibility.md) for vehicle-specific information.
+
+## Demonstrations
+
+### Apple CarPlay
+
+CarPlay Dashboard combines navigation and playback controls on the Blazer EV's wide display.
 
 <p align="center">
-  <img src="docs/screenshots/AA-Streaming-Screenshot.jpg" alt="Android Auto streaming on a 2024 Blazer EV via OpenAutoLink" width="720">
-  <br>
-  <em>Android Auto streaming wirelessly on a 2024 Chevrolet Blazer EV</em>
+  <img src="docs/screenshots/CarPlay-Dashboard-Fullscreen.jpg" alt="Apple CarPlay Dashboard in fullscreen mode on a Chevrolet Blazer EV" width="720">
+  <br><em>Fullscreen CarPlay, with the vehicle's top system bar hidden.</em>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/AA-EV-Battery-Maps.jpg" alt="Google Maps showing EV battery percentage via OpenAutoLink" width="720">
-  <br>
-  <em>Google Maps displaying the car's EV battery level — real vehicle data forwarded through OpenAutoLink into Android Auto</em>
+  <img src="docs/screenshots/CarPlay-Dashboard-System-UI.jpg" alt="Apple CarPlay Dashboard with the Chevrolet Blazer EV's top system bar visible" width="720">
+  <br><em>CarPlay with the vehicle's top system bar visible. Climate controls remain accessible below in both views.</em>
 </p>
 
-> **First-of-its-kind EV integration:** OpenAutoLink forwards real EV battery percentage, range, fuel type, and charge port data from the car into Android Auto. Google Maps uses this to show battery level alongside navigation — something no other aftermarket solution provides.
-
-## Walkthrough
-
-See the full installation and setup walkthrough video on YouTube:
-
-[![OpenAutoLink Walkthrough](https://img.youtube.com/vi/AmQOL05EM5k/0.jpg)](https://www.youtube.com/watch?v=AmQOL05EM5k)
-
-> **Discuss on XDA:** [OpenAutoLink — Wireless Android Auto for AAOS (GM EVs)](https://xdaforums.com/t/open-source-openautolink-wireless-android-auto-bridge-for-aaos-gm-evs.4785192/)
-
-## Contents
-
-- [Why This Exists](#why-this-exists)
-- [How It Works](#how-it-works)
-- [Features](#features)
-- [EV Range Estimates](#ev-range-estimates)
-- [What You Need](#what-you-need)
-- [Quick Start](#quick-start)
-- [Video and Display](#video-and-display)
-- [Repository Layout](#repository-layout)
-- [Documentation](#documentation)
-- [Status](#status)
-- [Known Issues](#known-issues)
-- [Compatibility](#compatibility)
-- [Acknowledgments](#acknowledgments)
-- [License](#license)
-
-## Why This Exists
+### Android Auto
 
-Starting with the 2024 model year, GM dropped Apple CarPlay and Android Auto from its electric vehicles in favor of Google built-in infotainment. OpenAutoLink brings Android Auto back — the car app runs the AA protocol directly, connecting to the phone over WiFi with no intermediate hardware.
-
-## How It Works
-
-OpenAutoLink embeds the [aasdk](https://github.com/opencardev/aasdk) v1.6 C++ library directly into the AAOS app via JNI. The native layer handles the full AA protocol pipeline — SSL handshake, encryption, message framing, and channel multiplexing — while the Kotlin layer manages transport, video rendering, audio playback, and UI.
-
-### Connection Modes
-
-OpenAutoLink supports two connection modes. Pick one in Settings → Connection on **both** apps (they must match).
-
-**Car Hotspot mode (default, recommended):**
-The car's built-in WiFi hotspot is the network. One or more phones join it as clients. The companion app on each phone advertises itself via mDNS and a tiny identity probe; the car app discovers all connected phones, picks the preferred one (or shows a picker), and dials it directly over TCP.
-
-- ✅ **Multi-phone**: two drivers' phones can be connected to the car at once. Switch active phone with one tap.
-- ✅ **Zero hotspot toggling**: phones treat the car's WiFi like home WiFi — saved once, auto-rejoins forever.
-- ✅ **Fast cold-start**: car wakes → AP comes up immediately → phones auto-rejoin → projection resumes.
-- Requires a vehicle with a built-in WiFi hotspot (most modern GM EVs include one).
-
-**Phone Hotspot mode:**
-The phone is the access point; the car is a client. Single-phone optimized — simpler if your car doesn't have a built-in hotspot or if you don't want to use it.
-
-```
-┌─────────────────┐                              ┌──────────────────────────────┐
-│   Android Phone  │                              │   Car Head Unit (AAOS)       │
-│                  │                              │                              │
-│  OAL Companion   │◀── mDNS / identity probe ──▶│   Kotlin: transport, UI,     │
-│  joins car AP    │◀── AA protocol (TCP) ──────▶│   video, audio, sensors      │
-│  (Car Hotspot)   │                              │          ▼                    │
-│                  │                              │   C++ JNI: aasdk v1.6        │
-│         or       │                              │   SSL → Cryptor → Messenger  │
-│                  │                              │   → AA channels              │
-│  USB cable       │◀── AOA v2 (bulk USB) ──────▶│                              │
-│  (direct)        │                              │                              │
-└─────────────────┘                              └──────────────────────────────┘
-```
-
-## Features
-
-- **Car Hotspot mode (default)** — phones join the car's built-in WiFi like home WiFi. Multi-phone support: switch the active phone with one tap, no hotspot toggling
-- **Phone Hotspot mode** — phone is the AP, car is the client. Simpler single-phone fallback for cars without a built-in hotspot
-- **USB cable support** — AOA v2 direct connection for wired setups
-- **aasdk v1.6 native protocol** — battle-tested C++ AA library via JNI, not a reimplementation
-- **EV battery data in Android Auto** — battery %, range, fuel type, charge port forwarded from VHAL into AA. Google Maps shows battery level alongside navigation
-- **H.264, H.265, and VP9** video with auto-negotiation. Up to 4K with AA Developer Mode
-- **PCM and AAC-LC audio** — PCM for compatibility, AAC-LC for ~10× WiFi bandwidth reduction
-- **Pixel-perfect display adaptation** — (Still a work in progress) auto-computed AA scaling for wide and ultra-wide AAOS screens to the full screen isused without stretching UI.
-- **Per-purpose audio volume** — separate sliders for media, navigation, and assistant
-- **Custom key remapping** — map any physical button to any AA action
-- **Microphone enhancement** — NoiseSuppressor, AGC, AcousticEchoCanceler
-- **Instrument cluster** — turn-by-turn navigation and media metadata on supported vehicles
-- **Full sensor suite** — GPS, accelerometer, gyroscope, compass, EV energy model (21 sensor types)
-- **Steering wheel controls** — media, voice, and DPAD forwarded to AA
-- **Configurable display** — fullscreen/windowed, safe area insets, DPI, margins, scaling mode
-- **Stats overlay** — codec, resolution, FPS, bitrate, WiFi band, decoder info
-- **Automatic reconnect** — car sleep → wake → projection resumes with no user interaction
-- **Built-in diagnostics** — USB device scanner, network probe, remote log server (TCP 6555), VHAL browser
-
-## EV Range Estimates
-
-Native AAOS Google Maps has a private, per-vehicle EV profile (charge curves, aerodynamics, real DCFC power) it uses to predict battery-on-arrival. Apps cannot read that profile. OpenAutoLink builds the next best thing: a tunable energy model from real VHAL data plus an EPA-derived profile database, sent to Maps as the standard `VehicleEnergyModel` sensor.
-
-Open it from **Settings → EV** (its own tab in the Settings screen).
-
-- **Detected vehicle card** — looks up `Make|Model|Year` from VHAL against a bundled database of 46 popular EVs (Blazer EV, Lyriq, Hummer EV, Mach-E, F-150 Lightning, Model 3/Y, IONIQ 5/6, EV6, EV9, ID.4, Rivian R1T/R1S, Polestar 2/3/4, Volvo EX30/EX90, BMW i4/iX, Mercedes EQE/EQS, Honda Prologue, Acura ZDX, and more). When matched, one tap applies EPA Wh/km and DCFC kW.
-- **Four driving-rate modes**:
-  - **Derived** *(default)* — uses the dashboard's range estimate. Behaves identically to previous releases.
-  - **Multiplier** — scale the derived value 0.50× – 1.50× to nudge Maps optimistic or pessimistic.
-  - **Manual** — set Wh/km directly with a slider (80–300).
-  - **Learned** — auto-tunes from real driving. Computes a rolling Wh/km from `Δbattery ÷ Δdistance` (distance integrated from VHAL speed, since GM blocks `PERF_ODOMETER`). Per-vehicle state persists across car-off and reconnects. Skips ticks while charging or regenerating; rejects outliers; resets after long gaps.
-- **Other tunable fields** — auxiliary load, aerodynamic coefficient, reserve %, max charge / discharge power.
-- **Live readout** — shows current battery, range, charging power, derived rate, and the effective rate that will reach Maps.
-- **Send Now** — push the updated model immediately so changes show up in Maps within seconds.
-- **Profile database refresh** *(opt-in)* — fetch the latest profile JSON from network with a 4-second timeout, validated and cached locally. Defaults to OFF so the head unit doesn't depend on internet.
+<p align="center">
+  <img src="docs/screenshots/AA-Streaming-Screenshot.jpg" alt="Android Auto streaming wirelessly on a 2024 Chevrolet Blazer EV" width="720">
+  <br><em>Android Auto on the Blazer EV.</em>
+</p>
 
-> The bundled profiles ship with the APK and work fully offline. Updates land via app releases or the manual refresh button — never as a silent background fetch.
+<p align="center">
+  <img src="docs/screenshots/AA-EV-Battery-Maps.jpg" alt="Google Maps showing vehicle battery data through OpenAutoLink" width="720">
+  <br><em>Real vehicle battery data forwarded into Android Auto's Google Maps.</em>
+</p>
 
-## What You Need
+[![OpenAutoLink walkthrough](https://img.youtube.com/vi/2KcsTZalXcc/0.jpg)](https://youtu.be/2KcsTZalXcc)
 
-| Item | Notes |
-|------|-------|
-| **AAOS vehicle** | Tested on 2024 Chevrolet Blazer EV. Other GM EVs likely work |
-| **Android phone** | Running the OpenAutoLink Companion app |
-| **Google Play Console account** | To publish the AAOS app to your car |
+The walkthrough's original wireless setup predates Android Auto 17.4. Use the WPP guide, not the video's historical connection instructions.
 
-That's it. No SBC, no Ethernet adapter, no extra hardware.
+[![Android Auto on a 2027 Chevrolet Bolt](https://img.youtube.com/vi/xEYOxJroplQ/0.jpg)](https://www.youtube.com/watch?v=xEYOxJroplQ)
 
-### Phone Setup
+## Diagnostics and useful test reports
 
-Install the **OpenAutoLink Companion** app on your phone. It handles:
-- Starting the TCP server for the head unit to discover and connect to automatically.
-- Android Auto auto-start once TCP connection from the car is made.
+Enable OAL file logging **before** reproducing a problem, then use the configured log-upload control. Each app uploads **only its own logs**: the car upload does not collect companion or iPhone logs. Consecutive uploads can contain overlapping sessions.
 
-You can either download a prebuilt APK from [GitHub Actions](https://github.com/mossyhub/openautolink/actions/workflows/build-companion.yml) (click the latest run → Artifacts → `companion-debug-apk`) or build it yourself from the `companion/` directory.
+Include:
 
-## Quick Start
+- Vehicle/model year, AAOS version and exact OAL build.
+- Phone model, Android Auto or iOS version, and the chosen protocol/transport.
+- Approximate attempt time, configuration changes and what appeared on both screens.
+- Whether Wi-Fi joined, projection rendered, touch worked and audio was audible—these are separate outcomes.
+- For cluster issues, the navigation app and what appeared on the cluster/media display.
 
-### 1. Install the Companion App (Phone)
+Never post passwords, accessory credentials, upload invitation tokens or account emails. Logs/screenshots may contain private identifiers, location or media; use the configured private upload route rather than a public raw dump. See [Troubleshooting](docs/troubleshooting.md) and [Privacy policy](docs/privacy-policy.md).
 
-**Option A — Download prebuilt APK:**
-1. Go to [Build Companion APK](https://github.com/mossyhub/openautolink/actions/workflows/build-companion.yml) on GitHub Actions.
-2. Click the latest successful run.
-3. Download the `companion-debug-apk` artifact.
-4. Unzip and install the APK on your phone (enable "Install from unknown sources" if prompted).
+## Documentation and development
 
-**Option B — Build from source:**
-```powershell
-# Windows
-cd companion
-..\gradlew assembleDebug
-adb install -r build/outputs/apk/debug/*.apk
-```
-```bash
-# Linux / macOS
-cd companion
-../gradlew assembleDebug
-adb install -r build/outputs/apk/debug/*.apk
-```
+User guides:
 
-The companion APK is signed with the Android debug key, which is fine for sideloading.
+- [GM installation](docs/install-gm.md) and [personal AAB builder](docs/build-aab.md)
+- [Wireless Android Auto](docs/wireless-wpp.md)
+- [Compatibility](docs/compatibility.md), [EV range estimates](docs/ev-range.md) and [phone calls](docs/phone-calls.md)
+- [Troubleshooting](docs/troubleshooting.md) and [privacy policy](docs/privacy-policy.md)
 
-### 2. Build and Publish the Car App (AAOS)
+Developer guides:
 
-Because this is an AAOS app, installation on the car goes through your own Google Play Console account:
+- [Architecture](docs/architecture.md)
+- [CarPlay authentication/build policy](docs/carplay-private-mfi-assets.md)
+- [Connection modes and USB switching](docs/usb-hotplug-independent-protocol-modes.md)
+- [CarPlay networking](docs/carplay-network-contract.md), [display sizing](docs/carplay-window-safe-area-contract.md) and [cluster integration](docs/carplay-cluster-metadata-handoff.md)
 
-1. Create a [Google Play Console](https://play.google.com/console/) developer account.
-2. Create a new app and configure an AAOS release track.
-3. Change the package name in `app/build.gradle.kts` from `com.openautolink.app` to your own unique ID.
-4. Generate an upload keystore:
-   ```powershell
-   .\scripts\create-upload-keystore.ps1
-   ```
-5. Build and sign the release AAB:
-   ```powershell
-   # Windows (uses DPAPI-saved credentials)
-   .\scripts\bundle-release.ps1
-   ```
-   ```bash
-   # Linux / macOS (uses env-var credentials — see scripts/linux/README.md)
-   export OAL_KEYSTORE_PASS='...'
-   export OAL_KEY_PASS='...'
-   scripts/linux/bundle-release.sh
-   ```
-6. Upload the AAB to Play Console, publish, and install on the car via Play Store.
-7. Grant the **Car Information** permission: Settings → Apps → OpenAutoLink → Permissions.
+## Contributing and support
 
-### 3. Connect
+Use [GitHub issues](https://github.com/mossyhub/openautolink/issues) for reproducible defects and [XDA](https://xdaforums.com/t/open-source-openautolink-wireless-android-auto-bridge-for-aaos-gm-evs.4785192/) for setup and owner reports. Include exact builds, reproduction steps and logs.
 
-OpenAutoLink defaults to **Car Hotspot mode** on both apps.
-
-#### One-Time Setup
-
-1. **Enable the car's WiFi hotspot.** On the head unit: Settings → Network & Internet → Hotspot (or your manufacturer's equivalent). Note the SSID and password. **No data plan is required** — OpenAutoLink only uses the WiFi network for local communication between the phone and car. The hotspot does not need an active OnStar or cellular data subscription.
-
-2. **Connect your phone to the car's WiFi.** On your phone, go to Settings → WiFi and join the car's hotspot like you would any regular WiFi network. This saves the network so Android can auto-reconnect later. You only need to do this once per car.
-   > **Tip:** If your car doesn't have a data plan (e.g. no OnStar subscription), the car's hotspot has no internet. Phones will detect this and pop a notification asking if you want to disconnect or switch networks — tell it to **stay connected**. Modern Android is smart enough to keep the car WiFi for the projection link while routing the phone's own internet traffic over cellular.
-
-3. **Open the Companion app** on your phone and configure it:
-   - Under **Car WiFi**, tap **Add Car WiFi** and enter the car's WiFi SSID and password. This allows the app to force-connect your phone to the car's WiFi even when you're already on another network (like your home WiFi in the driveway). Your password is stored locally on the phone only — it is never sent anywhere.
-   - Tap **Connect Now** while near the car. This performs a one-time connection that grants the app permission to manage the car's WiFi automatically in the future. If the car WiFi is already a saved network on your phone, this happens silently. Otherwise, Android will show a one-time prompt — tap the car's WiFi to approve.
-   - Under **Auto-Start**, the default is **Bluetooth + WiFi Scan (recommended)**. Tap **Select Devices** and check your car's Bluetooth name. This way, the companion service starts automatically when your phone connects to the car's Bluetooth.
-
-4. **Configure Bluetooth for AA (important).** Keep your phone paired to the car's Bluetooth — the Bluetooth connection is what triggers the companion app to start. But go into your **phone's Bluetooth settings → tap the car's name → turn off Media Audio and Phone Calls.** When Android Auto is running, media and phone calls flow through the AA session natively. If you leave the car's Bluetooth media/calls enabled, GM's built-in apps will compete with AA for audio and calls, causing a poor experience (doubled audio, missed calls, steering wheel buttons not working correctly).
-
-5. **Open OpenAutoLink on the car.** The phone chooser appears with every phone the car can see. Tap your phone to connect — that phone is saved as your default for future drives.
-
-#### Day-to-Day
-
-Once setup is complete, the daily experience is fully automatic:
-
-1. Get in the car and start it.
-2. Bluetooth pairs automatically → companion service starts.
-3. The app connects your phone to the car's WiFi (even if you're still on home WiFi).
-4. The car discovers the phone → Android Auto projection appears.
-
-No interaction needed. If your phone was already on the car's WiFi (e.g. you weren't near your home network), it connects even faster since no WiFi switch is needed.
-
-**Multiple drivers?** Both phones can be on the car's WiFi at the same time. The car connects to your default phone automatically. Tap the floating phone icon on the projection screen to switch — the chooser shows every visible phone with online/offline status.
-
-**Changing the default phone.** Tap a different phone in the chooser to switch for this drive, or go to Settings → Connection → Known Phones → "Set Default" to change it permanently.
-
-> **Tip:** The companion app has a built-in **Setup Guide** (tap the info button next to "Car WiFi") that walks you through these steps.
-
-#### Alternative: Phone Hotspot mode
-
-If your car doesn't have a built-in WiFi hotspot:
-
-1. In Settings → Connection on **both** apps, switch to **Phone Hotspot**.
-2. Turn on your phone's WiFi hotspot (Settings → Hotspot / Tethering).
-3. On the head unit: Settings → Network & Internet → WiFi → join the phone's hotspot.
-4. Open the Companion app and tap **Start**.
-5. Open OpenAutoLink on the car.
-
-> **Hotspot reconnect note:** When the car wakes from sleep, it should automatically rejoin the phone's hotspot — but in practice this can take 30+ seconds or occasionally fail. If the car doesn't reconnect, toggle the phone hotspot off and back on.
-
-#### USB
-
-1. Plug the phone into the head unit's USB port.
-2. OpenAutoLink detects the device and performs the AOA v2 handshake.
-3. Android Auto projection starts over the USB connection.
-
-> **GM AAOS USB permission note:** GM head units ask for USB connection permission every time, even with "Always allow" checked. Known GM AAOS bug — there is no workaround.
-
-### 4. Recommended Settings
-
-- **Uninstall or disable music apps on the head unit.** If Spotify, YouTube Music, or another music app is installed on both the AAOS head unit and the phone, media controls (steering wheel buttons, play/pause, skip) can get confused — the car may try to control the AAOS app and the AA app simultaneously. Uninstall or disable the AAOS versions (Settings → Apps) so media controls go exclusively to the phone's AA session.
-- **Disable the car's "Hey Google" detection.** The AAOS built-in Google Assistant and Android Auto's assistant will both try to respond to "Hey Google," causing conflicts. Turn off "Hey Google" detection in the car's Settings → Google → Google Assistant. The steering wheel voice button will still trigger the car's built-in assistant (this can't be changed), but "Hey Google" will go exclusively to the AA session on the phone.
-
-### Video and Display
-
-## Resolution Tiers
-
-| Resolution | Codec | Notes |
-|-----------|-------|-------|
-| 480p (800×480) | H.264 | Always available |
-| 720p (1280×720) | H.264 | Always available |
-| 1080p (1920×1080) | H.264, H.265, VP9 | Default tier |
-| 1440p (2560×1440) | H.265, VP9 | Requires AA Developer Mode |
-| 4K (3840×2160) | H.265, VP9 | Requires AA Developer Mode |
-
-By default, the app uses auto-negotiation — the phone picks the best codec and resolution it supports.
-
-## Display Adaptation
-
-OpenAutoLink tries to auto-compute a good  scale for AA UI to use for your screen, but you will want to play with and adjust it for your cars screen. This can be done using the DPI setting in the app. this controls the scale of the AA UI. There is no way to directly tell AA what layout to use, but you will notice by making changes to the DPI there are certain scales at which AA will change the layout...so choose a scale that is visually good on your screen, but also makes AA choose the wide side-by-side layout vs portrait layout (maps is a single wide banner at the top).
-
-> **Blazer EV tip:** Pull the top safe area inset down ~50px.
-
-### Historical
-
-The original architecture used an SBC (single-board computer) running a C++ bridge binary and Python Bluetooth/WiFi scripts to relay Android Auto from the phone to the car over Ethernet. That was replaced by direct mode. The app initially reimplemented the AA protocol in Kotlin, which was then replaced by the current aasdk C++ JNI approach for protocol correctness and performance. The bridge code is preserved on the [`bridge-mode`](https://github.com/mossyhub/openautolink/tree/bridge-mode) branch.
-
-## Documentation
-
-| Doc | Purpose |
-|-----|---------|
-| [Architecture](docs/architecture.md) | Component islands and system structure |
-| [Embedded Knowledge](docs/embedded-knowledge.md) | Lessons from real-car testing — **read before touching video/audio/VHAL** |
-| [USB Transport Plan](docs/usb-transport-plan.md) | AOA v2 design and implementation |
-| [Local Testing](docs/testing.md) | Emulator testing, remote diagnostics, no-ADB debugging |
-| [Wire Protocol](docs/protocol.md) | OAL protocol details (bridge-mode reference) |
-| [Multi-Phone Plan](docs/multi-phone.md) | Multi-phone design over Car Hotspot (TCP/mDNS) |
-| [HUR Feature Comparison](docs/headunit-revived-feature-comparison.md) | Feature parity tracking vs Headunit Revived |
-
-## Known Issues
-
-- **H.265 video may appear green-tinted** on first connection for 30–45 seconds. May be Qualcomm-specific — not yet confirmed on other SoCs
-
-If you encounter other problems, please [open an issue](https://github.com/mossyhub/openautolink/issues).
-
-## Compatibility
-
-Validated on a **2024 Chevrolet Blazer EV** running AAOS 12L. Other GM EVs on similar AAOS platforms likely work but have not been broadly tested. Non-GM AAOS vehicles may have different restrictions.
-
-The companion app runs on any Android phone over WiFi. The car app and the phone need to be on the same network — either the car's hotspot or the phone's hotspot.
+**Polestar and other non-GM AAOS testers are especially welcome.** Both Android and iPhone owners are welcome. For future maintainer Play access, join the [temporary Google Group waitlist](#car-app-on-a-locked-gm-vehicle) and wait for the readiness announcement; new intake is paused, and group approval does not enable Community installation now. No DM or separate email collection is required. Group membership does not establish vehicle compatibility. Public GitHub builds omit private CarPlay authentication assets; see the build policy before choosing that installation route.
 
 ## Acknowledgments
 
-### Core Dependency
-
-- **[opencardev/aasdk](https://github.com/opencardev/aasdk)** — The Android Auto protocol library at the heart of OpenAutoLink. Our [fork](https://github.com/mossyhub/aasdk) (branch `openautolink`) adds NavigationStatus extensions and EV energy model sensor types. The C++ library runs directly on the head unit via JNI.
-
-### Where It Started
-
-- **[metheos/carlink_native](https://github.com/metheos/carlink_native)** / **[lvalen91/carlink_native](https://github.com/lvalen91/carlink_native)** and the **[XDA CarLink thread](https://xdaforums.com/t/carlink.4774308)** inspired the original proof of concept.
-
-### Projects I Learned From
-
-- **[opencardev/openauto](https://github.com/opencardev/openauto)** — head unit emulator architecture.
-- **[nickel110/WirelessAndroidAutoDongle](https://github.com/nickel110/WirelessAndroidAutoDongle)** — BT pairing and WiFi credential exchange reference.
-- **[andrerinas/headunit-revived](https://github.com/nickel110/headunit-revived)** — AA receiver app reference for protocol implementation and feature ideas.
-
-### On AI Assistance
-
-This project is heavily AI-assisted, but grounded in extensive real hardware testing. The code moves faster with Copilot; the driveway testing, log analysis, and protocol debugging are what determine whether the result is actually good.
+- [opencardev/aasdk](https://github.com/opencardev/aasdk) — Android Auto protocol library; the OAL fork adds navigation and EV energy-model extensions.
+- [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) — CarPlay receiver source/reference adapted for OAL; upstream credits shilapi/xcertplay. See retained source notices and the private authentication policy.
+- [metheos/carlink_native](https://github.com/metheos/carlink_native), [lvalen91/Carlink](https://github.com/lvalen91/Carlink), and the [XDA Carlink thread](https://xdaforums.com/t/carlink.4774308/) — proof-of-concept inspiration and technical collaboration.
+- [opencardev/openauto](https://github.com/opencardev/openauto) — head-unit architecture reference.
+- [nisargjhaveri/WirelessAndroidAutoDongle](https://github.com/nisargjhaveri/WirelessAndroidAutoDongle) — Bluetooth/Wi-Fi bootstrap reference.
+- [andreknieriem/open-headunit](https://github.com/andreknieriem/open-headunit) — receiver/protocol reference.
 
 ## License
 
-TBD
+OpenAutoLink is licensed under the [GNU General Public License v3.0](LICENSE). Retain the attribution and license notices for included/adapted components. Source availability does not confer rights to redistribute private accessory authentication assets.

@@ -30,10 +30,17 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -63,25 +70,107 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openautolink.app.R
+import com.openautolink.app.carplay.CarPlayProjectionLayer
 import com.openautolink.app.audio.AudioStats
 import com.openautolink.app.session.SessionState
-import com.openautolink.app.ui.components.DraggableOverlayButton
+import com.openautolink.app.ui.components.ProjectionOverlayControls
+import com.openautolink.app.ui.components.StatsForNerdsOverlay
+import com.openautolink.app.ui.components.StatLine
 import com.openautolink.app.video.VideoStats
+
+@Composable
+private fun CarPlayRecoveryPanel(
+    guidance: String,
+    enabled: Boolean,
+    onRetry: () -> Unit,
+    onSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier.padding(24.dp).background(Color.Black.copy(alpha = 0.85f)).padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(guidance, color = Color.White, textAlign = TextAlign.Center)
+        Row {
+            androidx.compose.material3.TextButton(onClick = onSettings) { Text("Connection settings") }
+            androidx.compose.material3.TextButton(onClick = onRetry, enabled = enabled,
+                modifier = Modifier.testTag("carPlayRetry")) { Text("Retry CarPlay") }
+        }
+    }
+}
+
+/** Same compact, passive treatment as AA's keyframe wait; never owns projected input. */
+@Composable
+private fun CarPlayVideoWaitIndicator(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0x99000000))
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .testTag("carPlayVideoWaitIndicator"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+        Text("Waiting for video\u2026", style = MaterialTheme.typography.bodyMedium, color = Color.White)
+    }
+}
+
+/** Confirmation only: the ViewModel owns routing, permissions and exact-generation retirement. */
+@Composable
+private fun UsbHotPlugSwitchDialog(
+    prompt: com.openautolink.app.carplay.UsbHotPlugPrompt,
+    onSwitch: () -> Unit,
+    onStay: () -> Unit,
+) {
+    androidx.compose.material3.AlertDialog(
+        modifier = Modifier.testTag("usbHotPlugPrompt"),
+        onDismissRequest = onStay,
+        title = { Text("USB phone connected") },
+        text = { Text("Switch to ${prompt.protocolLabel} for this connection? Your normal connection settings will not change.") },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onSwitch,
+                modifier = Modifier.testTag("usbHotPlugSwitch")) { Text("Switch") }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onStay,
+                modifier = Modifier.testTag("usbHotPlugStay")) { Text("Stay here") }
+        },
+    )
+}
 
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun ProjectionScreen(
     viewModel: ProjectionViewModel = viewModel(),
     onNavigateToSettings: () -> Unit = {},
-    settingsOverlay: @Composable (onBack: () -> Unit, onShowDiagnostics: () -> Unit) -> Unit = { _, _ -> },
+    onReconnect: () -> Unit = {},
+    settingsOverlay: @Composable (onBack: () -> Unit, onShowDiagnostics: () -> Unit,
+        onCarPlaySafeEditor: () -> Unit) -> Unit = { _, _, _ -> },
     diagnosticsOverlay: @Composable (onBack: () -> Unit) -> Unit = {},
+    carPlaySafeEditorOverlay: @Composable (onBack: () -> Unit) -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val carPlayState by viewModel.carPlayState.collectAsStateWithLifecycle()
+    val usbHotPlugPrompt by viewModel.usbHotPlugPrompt.collectAsStateWithLifecycle()
+    val usbSwitchFailure by viewModel.usbSwitchFailure.collectAsStateWithLifecycle()
+    val carPlayEnabled by viewModel.carPlayEnabled.collectAsStateWithLifecycle()
+    val carPlayStartupGuidance by viewModel.carPlayStartupGuidance.collectAsStateWithLifecycle()
+    val carPlayPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        if (grants.values.all { it }) viewModel.connectCarPlay()
+    }
+    val retryCarPlay = {
+        carPlayPermissionLauncher.launch(arrayOf(
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+            android.Manifest.permission.BLUETOOTH_SCAN,
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ))
+    }
     val connectionMode by viewModel.connectionMode.collectAsStateWithLifecycle()
+    val directTransport by viewModel.directTransport.collectAsStateWithLifecycle()
     val isCarHotspotMode = connectionMode == com.openautolink.app.data.AppPreferences.CONNECTION_MODE_CAR_HOTSPOT
     val carHotspotPhones by viewModel.carHotspotPhones.collectAsStateWithLifecycle()
     val carHotspotSweeping by viewModel.carHotspotSweepActive.collectAsStateWithLifecycle()
@@ -92,46 +181,139 @@ fun ProjectionScreen(
     val carHotspotStatus by viewModel.carHotspotStatus.collectAsStateWithLifecycle()
     val carHotspotStatusDetail by viewModel.carHotspotStatusDetail.collectAsStateWithLifecycle()
     val chooserMessage by viewModel.carHotspotChooserMessage.collectAsStateWithLifecycle()
+    val bluetoothPhoneHost by viewModel.bluetoothPhoneHost.collectAsStateWithLifecycle()
     val activePhoneId by viewModel.activePhoneId.collectAsStateWithLifecycle()
 
     // Settings overlay state
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    // Separate sibling overlay; never navigate away from or re-key the live Surface.
+    var showCarPlaySafeEditor by remember { mutableStateOf(false) }
     // Diagnostics overlay state — rendered as overlay (not nav destination) so the
     // projection Surface stays alive underneath. Returning to projection avoids
     // a codec/Surface re-init and the black frames that come with it.
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+
+    // USB authorization recovery is independent of the saved AA/WPP mode and
+    // must also survive CarPlay's early return below. Observation is not consent.
+    val transportMode by viewModel.transportMode.collectAsStateWithLifecycle()
+    val usbState by com.openautolink.app.transport.usb.UsbConnectionManager
+        .connectionState.collectAsStateWithLifecycle()
+    val usbDevices by com.openautolink.app.transport.usb.UsbConnectionManager
+        .availableDevices.collectAsStateWithLifecycle()
+    val showUsbPicker = usbHotPlugPrompt == null && !showCarPlaySafeEditor &&
+        (!carPlayState.selected || usbState == com.openautolink.app.transport.usb.UsbConnectionState.AWAITING_USER_SELECTION) &&
+        UsbPickerVisibility.shouldShow(
+            transportMode, showSettings, showDiagnostics,
+            carPlayEnabled = carPlayEnabled, usbState = usbState, devices = usbDevices,
+        )
 
     LaunchedEffect(showSettings) {
         viewModel.setSettingsOpen(showSettings)
     }
 
     DisposableEffect(Unit) {
-        viewModel.connect()
+        viewModel.startProjectionOnce()
         onDispose {
             // Don't disconnect on dispose — session survives config changes
         }
     }
 
-    // Compute explicit padding from system bar AND display cutout dimensions.
-    // Use getInsetsIgnoringVisibility() because AAOS CarSystemUI may not update
-    // inset values when bars are requested to hide via WindowInsetsController.
-    // Display cutout insets represent physically curved/missing screen areas.
-    val view = LocalView.current
-    val rootInsets = view.rootWindowInsets
-    val sysBarInsets = rootInsets?.getInsetsIgnoringVisibility(
-        android.view.WindowInsets.Type.systemBars()
-    )
-    val cutoutInsets = rootInsets?.getInsetsIgnoringVisibility(
-        android.view.WindowInsets.Type.displayCutout()
-    )
-    val barTop = sysBarInsets?.top ?: 0
-    val barBottom = sysBarInsets?.bottom ?: 0
-    val barLeft = sysBarInsets?.left ?: 0
-    val barRight = sysBarInsets?.right ?: 0
-    val cutTop = cutoutInsets?.top ?: 0
-    val cutBottom = cutoutInsets?.bottom ?: 0
-    val cutLeft = cutoutInsets?.left ?: 0
-    val cutRight = cutoutInsets?.right ?: 0
+    // Keep the AA density calculations unchanged; ProjectionViewport owns mode padding once.
+    val density = LocalDensity.current
+
+    // One generation-qualified confirmation for either projection owner, not a settings action.
+    // Keep the current Surface and the sibling safe-area editor in their existing composition.
+    if (!showSettings && !showDiagnostics && !showCarPlaySafeEditor) {
+        if (usbHotPlugPrompt == null) usbSwitchFailure?.let { guidance ->
+            androidx.compose.material3.AlertDialog(
+                modifier = Modifier.testTag("usbSwitchFailure"),
+                onDismissRequest = viewModel::dismissUsbSwitchFailure,
+                title = { Text("USB switch paused") },
+                text = { Text(guidance) },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = viewModel::retryUsbSwitch) { Text("Retry USB") }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = viewModel::dismissUsbSwitchFailure) { Text("Dismiss") }
+                },
+            )
+        }
+        usbHotPlugPrompt?.let { prompt ->
+            key(prompt.generation) {
+                UsbHotPlugSwitchDialog(
+                    prompt = prompt,
+                    onSwitch = { viewModel.acceptUsbHotPlug(prompt.generation) },
+                    onStay = { viewModel.stayOnCurrentProjection(prompt.generation) },
+                )
+            }
+        }
+    }
+
+    if (carPlayState.selected) {
+        ProjectionViewport(uiState.displayMode) {
+            CarPlayProjectionLayer(
+                viewModel = viewModel, state = carPlayState, enabled = carPlayEnabled, controls = uiState,
+                onReconnect = onReconnect,
+                showSettings = showSettings, showDiagnostics = showDiagnostics,
+                onSettings = { showSettings = true },
+            )
+            if (CarPlayVideoWaitPolicy.shouldShow(
+                    carPlayState, carPlayEnabled,
+                    showSettings || showDiagnostics || showCarPlaySafeEditor || showUsbPicker || usbHotPlugPrompt != null || usbSwitchFailure != null,
+                )) {
+                CarPlayVideoWaitIndicator(Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp))
+            }
+            if (showSettings) settingsOverlay(
+                { showSettings = false }, { showSettings = false; showDiagnostics = true },
+                { showCarPlaySafeEditor = true })
+            if (showDiagnostics) diagnosticsOverlay { showDiagnostics = false }
+            // Same exact parent and constraints as CarPlayProjectionLayer, above settings chrome.
+            if (showCarPlaySafeEditor) carPlaySafeEditorOverlay { showCarPlaySafeEditor = false }
+        }
+        if (!showSettings && !showDiagnostics && !showUsbPicker && !carPlayState.busy &&
+            !carPlayState.evidence.videoRendered && carPlayState.failure == null) {
+            Box(Modifier.fillMaxSize()) {
+                CarPlayRecoveryPanel(
+                    guidance = carPlayStartupGuidance ?: carPlayState.status,
+                    enabled = carPlayEnabled,
+                    onRetry = retryCarPlay,
+                    onSettings = { showSettings = true },
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+        }
+
+        if (!showSettings && !showDiagnostics && usbHotPlugPrompt == null && !showUsbPicker) carPlayState.failure?.let { failure ->
+            androidx.compose.material3.AlertDialog(
+                modifier = Modifier.testTag("carPlayFailure"),
+                onDismissRequest = viewModel::dismissCarPlayFailure,
+                title = { Text("CarPlay connection failed") },
+                text = { Text(failure.userGuidance) },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = viewModel::returnToAndroidAuto) {
+                        Text("Return to Android Auto")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        androidx.compose.material3.TextButton(onClick = { showSettings = true; viewModel.dismissCarPlayFailure() }) {
+                            Text("Connection settings")
+                        }
+                        androidx.compose.material3.TextButton(onClick = retryCarPlay, enabled = carPlayEnabled) {
+                            Text("Retry CarPlay")
+                        }
+                    }
+                },
+            )
+        }
+        androidx.activity.compose.BackHandler(!showCarPlaySafeEditor && (showSettings || showDiagnostics)) {
+            showSettings = false; showDiagnostics = false
+        }
+        if (showUsbPicker) {
+            UsbDevicePickerOverlay(onOpenSettings = { showSettings = true })
+        }
+        return
+    }
 
     // Effective system inset = max(systemBars, displayCutout) per edge. This
     // is what AA should treat as `content_insets` so dropdowns/dialogs avoid
@@ -162,30 +344,7 @@ fun ProjectionScreen(
         viewModel.setSystemInsets(0, 0, 0, 0)
     }
 
-    val density = LocalDensity.current
-    val displayModePadding = with(density) {
-        when (uiState.displayMode) {
-            // System UI visible — pad for status bar (top), nav bar (bottom), and cutouts.
-            "system_ui_visible" -> androidx.compose.foundation.layout.PaddingValues(
-                top = maxOf(barTop, cutTop).toDp(),
-                bottom = maxOf(barBottom, cutBottom).toDp(),
-                start = maxOf(barLeft, cutLeft).toDp(),
-                end = maxOf(barRight, cutRight).toDp()
-            )
-            // Fullscreen — no padding. Video fills entire framebuffer.
-            // AA stable_insets (right only) keep buttons away from the curve.
-            "fullscreen_immersive" -> androidx.compose.foundation.layout.PaddingValues()
-            else -> androidx.compose.foundation.layout.PaddingValues()
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .padding(displayModePadding)
-            .testTag("projectionScreen")
-    ) {
+    ProjectionViewport(uiState.displayMode, Modifier.testTag("projectionScreen")) {
         // The Box's content area = the "render rect" — the region where the
         // AA SurfaceView actually lands after displayMode padding. Push it
         // (plus the panel's reported DPI) to SessionManager so auto-DPI can
@@ -437,8 +596,16 @@ fun ProjectionScreen(
             }
         }
 
-        // Connection status HUD — centered overlay, visible when not streaming
-        if (uiState.sessionState != SessionState.STREAMING) {
+        // Setup/retry is secondary recovery UI, not the normal startup mechanism.
+        if (carPlayEnabled && carPlayStartupGuidance != null && !showSettings && !showDiagnostics) {
+            CarPlayRecoveryPanel(
+                guidance = carPlayStartupGuidance!!,
+                enabled = true,
+                onRetry = retryCarPlay,
+                onSettings = { showSettings = true },
+                modifier = Modifier.align(Alignment.Center),
+            )
+        } else if (uiState.sessionState != SessionState.STREAMING) {
             ConnectionHud(
                 uiState = uiState,
                 modifier = Modifier.align(Alignment.Center)
@@ -466,7 +633,16 @@ fun ProjectionScreen(
         // Waiting-for-keyframe indicator — subtle spinner during STREAMING when
         // the decoder has no IDR yet (black video). Disappears as soon as first
         // frame is decoded. Placed bottom-center to avoid blocking the projection.
-        if (uiState.sessionState == SessionState.STREAMING && uiState.videoStats.waitingForKeyframe) {
+        // Also show while CONNECTED, not only STREAMING.
+        //
+        // The 112-second black screen measured in-vehicle happened with the
+        // session healthy but no frames rendering yet, and gating on STREAMING
+        // alone meant the one indicator that explains the wait stayed hidden for
+        // the whole of it.
+        if ((uiState.sessionState == SessionState.STREAMING ||
+                uiState.sessionState == SessionState.CONNECTED) &&
+            uiState.videoStats.waitingForKeyframe
+        ) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -486,120 +662,60 @@ fun ProjectionScreen(
                         color = Color.White,
                         strokeWidth = 2.dp
                     )
-                    Text(
-                        text = "Loading video\u2026",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White
-                    )
+                    Column {
+                        Text(
+                            text = "Waiting for video\u2026",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White
+                        )
+                        // Real progress, not a spinner that says nothing.
+                        //
+                        // We cannot ask the phone for a keyframe — the request is
+                        // advisory and gearhead ignores it — so the honest readout
+                        // is how long we have waited against how often this phone
+                        // actually sends them, learned from the stream.
+                        val waited = uiState.videoStats.waitingForKeyframeMs
+                        val period = uiState.videoStats.estimatedKeyframePeriodMs
+                        if (waited > 1500) {
+                            val waitedS = waited / 1000
+                            val detail = if (period > 0) {
+                                val remain = ((period - waited) / 1000).coerceAtLeast(0)
+                                "${waitedS}s \u00b7 usually every ${period / 1000}s" +
+                                    if (remain > 0) " \u00b7 ~${remain}s left" else ""
+                            } else {
+                                "${waitedS}s \u00b7 the phone sends these on its own schedule"
+                            }
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFB0B0B0)
+                            )
+                            if (period > 0) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { (waited.toFloat() / period).coerceIn(0f, 1f) },
+                                    modifier = Modifier.width(220.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Floating overlay buttons — bottom-right, above nav bar. Draggable.
-        // Use BoxWithConstraints to get available bounds and pass them to
-        // buttons so they can clamp positions when display mode changes.
-        BoxWithConstraints(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 16.dp),
-        ) {
-            // `maxWidth.value` returns DP, but the drag offset inside
-            // DraggableOverlayButton is in PIXELS. Passing the DP value
-            // was clamping the drag to ~screen_width/density pixels —
-            // i.e. an "invisible wall" roughly 1/3 of the way across the
-            // screen on common AAOS panel densities. Convert to pixels.
-            val density = LocalDensity.current
-            val maxBoundsX = with(density) { this@BoxWithConstraints.maxWidth.toPx() }
-            val maxBoundsY = with(density) { this@BoxWithConstraints.maxHeight.toPx() }
-
-            Column {
-                // Settings button — draggable
-                DraggableOverlayButton(
-                    icon = Icons.Default.Settings,
-                    contentDescription = "Settings",
-                    onClick = { showSettings = true },
-                    positionKey = "overlay_settings",
-                    modifier = Modifier.testTag("settingsButton"),
-                    maxBoundsX = maxBoundsX,
-                    maxBoundsY = maxBoundsY,
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Switch Phone button — Car Hotspot mode only. Tapping opens a
-                // centered chooser overlay; the underlying AA session keeps
-                // streaming until the user explicitly picks a different phone.
-                if (isCarHotspotMode) {
-                    DraggableOverlayButton(
-                        icon = Icons.Default.PhoneAndroid,
-                        contentDescription = "Switch Phone",
-                        onClick = { viewModel.showCarHotspotChooser() },
-                        positionKey = "overlay_switch_phone",
-                        containerColor = if (carHotspotSwitching) {
-                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-                        } else {
-                            MaterialTheme.colorScheme.surface.copy(alpha = 0.5f)
-                        },
-                        tint = if (carHotspotSwitching) {
-                            MaterialTheme.colorScheme.onTertiary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        modifier = Modifier.testTag("switchPhoneButton"),
-                        maxBoundsX = maxBoundsX,
-                        maxBoundsY = maxBoundsY,
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-
-                // Stats button — draggable
-                DraggableOverlayButton(
-                    icon = Icons.Default.Info,
-                    contentDescription = "Stats for nerds",
-                    onClick = { viewModel.toggleStats() },
-                    positionKey = "overlay_stats",
-                    containerColor = if (uiState.showStats) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                    } else {
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.5f)
-                    },
-                    tint = if (uiState.showStats) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.testTag("statsButton"),
-                    maxBoundsX = maxBoundsX,
-                    maxBoundsY = maxBoundsY,
-                )
-
-                // File logging button — only shown when enabled in Settings → Diagnostics
-                if (uiState.fileLoggingEnabled) {
-                Spacer(modifier = Modifier.height(8.dp))
-
-                DraggableOverlayButton(
-                    icon = Icons.Default.FiberManualRecord,
-                    contentDescription = "File Logging",
-                    onClick = { viewModel.toggleFileLogging() },
-                    positionKey = "overlay_file_log",
-                    containerColor = if (uiState.fileLoggingActive) {
-                        Color.Red.copy(alpha = 0.7f)
-                    } else {
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.5f)
-                    },
-                    tint = if (uiState.fileLoggingActive) {
-                        Color.White
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.testTag("fileLogButton"),
-                    maxBoundsX = maxBoundsX,
-                    maxBoundsY = maxBoundsY,
-                )
-                } // end fileLoggingEnabled
-            }
-        }
+        ProjectionOverlayControls(
+            uiState = uiState,
+            onSettings = { showSettings = true },
+            onStats = viewModel::toggleStats,
+            onReconnect = onReconnect,
+            modifier = Modifier.align(Alignment.BottomEnd),
+            onSwitchPhone = if (PhoneSwitcherPolicy.visible(directTransport, connectionMode, uiState.overlayPhoneSwitchButton)) ({ viewModel.showCarHotspotChooser() }) else null,
+            carHotspotSwitching = carHotspotSwitching,
+            onFileLogging = viewModel::toggleFileLogging,
+            onUpload = viewModel::uploadLogsNow,
+            onSimulateIgnition = viewModel::simulateIgnitionCycle,
+        )
 
         // Stats overlay panel — bottom-left
         if (uiState.showStats) {
@@ -638,6 +754,7 @@ fun ProjectionScreen(
                         // straight to projection.
                         showDiagnostics = true
                     },
+                    { showCarPlaySafeEditor = true },
                 )
             }
         }
@@ -680,6 +797,7 @@ fun ProjectionScreen(
                     sweepProgress = carHotspotSweepProgress,
                     switching = carHotspotSwitching,
                     chooserMessage = chooserMessage,
+                    bluetoothPhoneHost = bluetoothPhoneHost,
                     onSelect = { viewModel.selectCarHotspotPhone(it) },
                     onSelectKnown = { kp ->
                         // Selecting a known-but-not-currently-discovered phone:
@@ -699,15 +817,16 @@ fun ProjectionScreen(
             }
         }
 
-        // USB device picker overlay — shown whenever the user has selected the
-        // USB transport, no session is connected yet, and one or more candidate
-        // devices are attached. Only the device the user picks will be granted
-        // permission and switched into AOA mode; we do NOT auto-prompt for
-        // every USB device the head unit enumerates.
-        val transportMode by viewModel.transportMode.collectAsStateWithLifecycle()
-        if (transportMode == "usb") {
-            UsbDevicePickerOverlay()
+        // The USB picker is above the floating controls in this Box. Never let
+        // it cover Settings/Diagnostics, and offer an explicit way back to the
+        // transport settings even while no phone is plugged in.
+        if (showUsbPicker) {
+            UsbDevicePickerOverlay(onOpenSettings = { showSettings = true })
         }
+
+        // Also supported while CarPlay is enabled in settings but Android Auto owns projection.
+        // Do not place this inside AnimatedVisibility/settings' rail, scroll or content pane.
+        if (showCarPlaySafeEditor) carPlaySafeEditorOverlay { showCarPlaySafeEditor = false }
 
     }
 }
@@ -838,6 +957,8 @@ private fun CarHotspotPhoneChooserOverlay(
     sweepProgress: String,
     switching: Boolean,
     chooserMessage: String?,
+    /** Companion IP of the Bluetooth-connected phone; null outside WPP mode. */
+    bluetoothPhoneHost: String?,
     onSelect: (com.openautolink.app.transport.PhoneDiscovery.DiscoveredPhone) -> Unit,
     onSelectKnown: (com.openautolink.app.data.KnownPhone) -> Unit,
     onSetDefault: (String) -> Unit,
@@ -960,6 +1081,11 @@ private fun CarHotspotPhoneChooserOverlay(
                     KnownPhoneRow(
                         phone = kp,
                         online = online,
+                        // Only meaningful in WPP mode. In Car Hotspot mode every
+                        // online phone is genuinely selectable, so flagging one
+                        // would be misleading rather than helpful.
+                        isBluetoothPhone = bluetoothPhoneHost != null &&
+                            discoveredById[kp.phoneId]?.host == bluetoothPhoneHost,
                         isActive = isActive,
                         isDefault = isDefault,
                         onTap = {
@@ -1052,6 +1178,13 @@ private fun KnownPhoneRow(
     online: Boolean,
     isActive: Boolean,
     isDefault: Boolean,
+    /**
+     * True for the phone connected to this car over Bluetooth.
+     *
+     * Only that phone can start Android Auto, so without marking it the list
+     * implies every online phone is equally usable.
+     */
+    isBluetoothPhone: Boolean = false,
     onTap: () -> Unit,
     onSetDefault: () -> Unit,
     onForget: () -> Unit,
@@ -1107,8 +1240,11 @@ private fun KnownPhoneRow(
                 }
             }
             Text(
-                if (online) "Online — id ${phone.phoneId.take(8)}"
-                else "Not on car WiFi",
+                when {
+                    isBluetoothPhone -> "Bluetooth connected — Android Auto starts here"
+                    online -> "Online — id ${phone.phoneId.take(8)}"
+                    else -> "Not on car WiFi"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1190,17 +1326,7 @@ private fun VideoStatsOverlay(
     wifiFrequencyMhz: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.Black.copy(alpha = 0.72f))
-            .padding(14.dp)
-            .testTag("videoStatsOverlay")
-    ) {
-        Column {
-            StatLine("Stats for nerds", "", header = true)
-            Spacer(modifier = Modifier.height(6.dp))
-
+    StatsForNerdsOverlay(modifier = modifier) {
             StatLine("Session", sessionState.name)
 
             // WiFi band
@@ -1232,9 +1358,9 @@ private fun VideoStatsOverlay(
                 if (stats.width > 0) {
                     StatLine("Resolution", "${stats.width}x${stats.height}")
                 }
-                StatLine("DPI", "$aaDpi (real)")
+                StatLine("DPI setting", "$aaDpi")
                 if (effectiveDpi > 0 && effectiveDpi != aaDpi) {
-                    StatLine("DPI sent", "$effectiveDpi (auto)",
+                    StatLine("Auto DPI base", "$effectiveDpi",
                         valueColor = Color(0xFF64B5F6))
                 }
                 if (aaPixelAspect > 0) {
@@ -1294,37 +1420,6 @@ private fun VideoStatsOverlay(
             } else {
                 StatLine("Audio", "not active")
             }
-        }
-    }
-}
-
-@Composable
-private fun StatLine(
-    label: String,
-    value: String,
-    header: Boolean = false,
-    valueColor: Color = Color.White,
-) {
-    Row(modifier = Modifier.padding(vertical = 1.dp)) {
-        Text(
-            text = label,
-            color = if (header) Color(0xFF64FFDA) else Color(0xFFB0BEC5),
-            fontSize = if (header) 16.sp else 13.sp,
-            fontWeight = if (header) FontWeight.Bold else FontWeight.Normal,
-            fontFamily = FontFamily.Monospace,
-            lineHeight = if (header) 20.sp else 16.sp,
-            modifier = Modifier.width(if (header) 200.dp else 100.dp),
-        )
-        if (value.isNotEmpty()) {
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = value,
-                color = valueColor,
-                fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
-                lineHeight = 16.sp,
-            )
-        }
     }
 }
 
@@ -1367,11 +1462,41 @@ private fun ConnectionHud(
 
             when (uiState.sessionState) {
                 SessionState.IDLE -> {
-                    Text(
-                        text = uiState.statusMessage,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = Color(0xFFB0B0B0)
-                    )
+                    // "Disconnected" on its own reads as "gave up", which is
+                    // wrong: after an ignition cycle the app sits here retrying
+                    // every few seconds and reconnects on its own. Show that it
+                    // is still working rather than leaving the user to guess.
+                    val retrying = uiState.reconnectAttempt > 0 ||
+                        uiState.statusMessage == "Disconnected"
+                    if (retrying) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            strokeWidth = 3.dp,
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Waiting for your phone\u2026",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (uiState.reconnectAttempt > 1) {
+                                "Reconnecting automatically — attempt ${uiState.reconnectAttempt}"
+                            } else {
+                                "Reconnecting automatically"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF9E9E9E),
+                        )
+                    } else {
+                        Text(
+                            text = uiState.statusMessage,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = Color(0xFFB0B0B0)
+                        )
+                    }
                 }
                 SessionState.CONNECTING -> {
                     CircularProgressIndicator(
@@ -1469,15 +1594,14 @@ private fun SafeAreaOverlay(
 }
 
 /**
- * Modal picker for USB transport mode.
+ * Modal picker for USB transport or explicit same-cable CarPlay authorization recovery.
  *
- * Shown only while the USB transport is selected and there is no active
- * AA session yet. Lists every non-hub USB device currently attached to the
- * head unit with a friendly name. Tapping a device triggers the OS USB
- * permission prompt and then the AOA v2 switch + connect flow.
+ * Lists attached non-hub devices. A row tap grants exact single-use recovery
+ * authority; existing Switch/Stay and awaited retirement still precede startup.
+ * Apple devices use CarPlay, never the Android Auto accessory switch.
  */
 @Composable
-private fun UsbDevicePickerOverlay() {
+private fun UsbDevicePickerOverlay(onOpenSettings: () -> Unit) {
     val devices by com.openautolink.app.transport.usb.UsbConnectionManager
         .availableDevices.collectAsStateWithLifecycle()
     val state by com.openautolink.app.transport.usb.UsbConnectionManager
@@ -1522,7 +1646,7 @@ private fun UsbDevicePickerOverlay() {
                         text = if (devices.isEmpty())
                             "Plug your phone into the car's USB port. Detected USB devices will appear here."
                         else
-                            "Tap your phone in the list. The car will request permission, then switch it to Android Auto accessory mode.",
+                            "Dismiss Android's USB dialog first, then tap your phone to authorize a USB permission request. Apple phones use CarPlay; Android phones use Android Auto. Your normal connection settings will not change.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1585,6 +1709,15 @@ private fun UsbDevicePickerOverlay() {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    FilledTonalButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("usbConnectionSettingsButton"),
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Connection settings")
+                    }
                 }
             }
         }

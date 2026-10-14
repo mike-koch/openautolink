@@ -5,16 +5,20 @@ import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Log
 import com.openautolink.app.diagnostics.DiagnosticLog
+import com.openautolink.app.data.EvLearnedRateEstimator
 import com.openautolink.app.transport.ControlMessage
+import com.openautolink.app.transport.VehiclePropertyObservation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Monitors VHAL properties via the AAOS Car API using reflection.
@@ -37,6 +41,8 @@ class VehicleDataForwarderImpl(
 
         // Minimum interval between vehicle data sends (ms)
         private const val SEND_INTERVAL_MS = 500L
+        private const val EV_STATUS_READ_INTERVAL_MS = 5_000L
+        private val CARPLAY_EV_PROPERTIES = setOf("RANGE_REMAINING", "EV_BATTERY_LEVEL", "EV_CURRENT_BATTERY_CAPACITY")
 
         /** Hardcoded property IDs for GM AAOS runtimes that strip VehiclePropertyIds field names.
          *  Integer IDs are stable across all AAOS implementations (defined in HAL spec). */
@@ -72,10 +78,14 @@ class VehicleDataForwarderImpl(
             "INFO_MAKE" to 0x11100101,
             "INFO_MODEL" to 0x11100102,
             "INFO_MODEL_YEAR" to 0x11400103,
+            // Round-6 additions — read-only props gated by CAR_MILEAGE/CAR_TIRES/CAR_DYNAMICS_STATE
+            "TIRE_PRESSURE" to 0x07410F07,
+            "ABS_ACTIVE" to 0x1120040A,
+            "TRACTION_CONTROL_ACTIVE" to 0x1120040B,
         )
     }
 
-    override var isActive: Boolean = false
+    @Volatile override var isActive: Boolean = false
         private set
 
     // Background scope for Car API calls (matches app_v1 pattern)
@@ -85,11 +95,34 @@ class VehicleDataForwarderImpl(
     private var carObject: Any? = null
     private var propertyManager: Any? = null
     private var callbackProxy: Any? = null  // ONE shared callback for all properties (app_v1 pattern)
-    private val trackedPropertyIds = mutableSetOf<Int>()  // registered property IDs for dispatch
+    private val trackedPropertyIds = ConcurrentHashMap.newKeySet<Int>()  // registered property IDs for dispatch
 
     // Latest values — updated by property callbacks, sent as batch
     private val currentValues = ConcurrentHashMap<Int, Any>()
+    // Guarded with the forwarder monitor, alongside value updates and batch snapshots.
+    private val evObservationMetadata = mutableMapOf<String, VehiclePropertyObservation>()
+    private val propertyChangeModes = mutableMapOf<Int, Int>()
+    private val observationSequence = AtomicLong()
+    private data class BufferedSafetyObservation(
+        val value: Any?,
+        val observation: VehiclePropertyObservation,
+    )
+    private val pendingSafetySubscriptions = mutableMapOf<Int, Long>()
+    private val bufferedSafetyObservations = mutableMapOf<Int, BufferedSafetyObservation>()
     private var lastSendTime = 0L
+
+    // HistoryProvider polling cache (Finding F.2). Refreshed every 5s on a
+    // dedicated coroutine; nullable when the provider is patched or returns
+    // no data. The build path falls back to SOC-derived math transparently.
+    private data class MotorPowerSnapshot(
+        val value: Float,
+        val observation: VehiclePropertyObservation,
+    )
+
+    @Volatile private var latestMotorPowerSnapshot: MotorPowerSnapshot? = null
+    @Volatile private var latestMotorTorqueNm: Float? = null
+    private var historyPollerJob: kotlinx.coroutines.Job? = null
+    private var evStatusPollerJob: kotlinx.coroutines.Job? = null
 
     // Previous ignition state — used to detect ON transitions for wake signaling
     @Volatile
@@ -116,48 +149,236 @@ class VehicleDataForwarderImpl(
     private val _latestVehicleData = MutableStateFlow(ControlMessage.VehicleData())
     override val latestVehicleData: StateFlow<ControlMessage.VehicleData> = _latestVehicleData.asStateFlow()
 
-    private val _propertyStatus = mutableMapOf<String, String>()
-    override val propertyStatus: Map<String, String> get() = _propertyStatus.toMap()
+    private val _propertyStatus = ConcurrentHashMap<String, String>()
+    override val propertyStatus: Map<String, String> get() =
+        java.util.Collections.unmodifiableMap(HashMap(_propertyStatus))
 
-    @Volatile private var startInFlight = false
+    private var startInFlight = false
+    private var desiredActive = false
+    private var lifecycleGeneration = 0L
+    private var startFailureGeneration: Long? = null
+    private var reconnectAttempt = 0
+    private var reconnectJob: kotlinx.coroutines.Job? = null
+    private var carLifecycleProxy: Any? = null
+    private val retryState = VhalRetryState()
+    // startInFlight owns the entire mutation/retirement lane, including refresh.
+    private var refreshRequested = 0L
+    private var refreshCompleted = 0L
+    private var requestedGrants: Map<String, Boolean>? = null
+    private val attemptedGrants = mutableMapOf<Int, Boolean>()
+    private val subscribedNames = mutableSetOf<String>()
 
-    override fun start() {
-        if (isActive) return
-        // Idempotency guard: if start() is already running on a coroutine,
-        // a second concurrent call must NOT launch another connectToCar +
-        // registerProperties — they race against each other and the
-        // emulator silently fails property subscription.
+    private fun permissionGrants(): Map<String, Boolean> = properties.mapNotNull { it.permission }
+        .distinct().associateWith { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun staticInfoMissing() = carMake == null || carModel == null || carYear == null ||
+        fuelTypes == null || evConnectorTypes == null
+
+    override fun requestSubscriptionRefresh(reason: String) {
+        val grants = permissionGrants()
+        var refreshGeneration: Long? = null
+        var restartGeneration: Long? = null
         synchronized(this) {
-            if (isActive || startInFlight) return
-            startInFlight = true
+            if (!desiredActive) return
+            if (requestedGrants != grants || (!startInFlight && (staticInfoMissing() || evStatusReadDue()))) {
+                // A grant epoch retries missing members of that group, including HALs
+                // that flattened an earlier permission failure to absent/rejected.
+                properties.filter { it.permission != null && requestedGrants?.get(it.permission) != grants[it.permission] }
+                    .forEach { prop -> VEHICLE_PROPERTY_ID_FALLBACK[prop.fieldName]?.let { id ->
+                        if (id !in trackedPropertyIds) attemptedGrants.remove(id)
+                    } }
+                requestedGrants = grants
+                refreshRequested++
+            }
+            DiagnosticLog.i("vhal", "VHAL refresh requested reason=$reason generation=$registrationGeneration grants=$grants pending=${refreshRequested > refreshCompleted}")
+            if (startInFlight) return
+            if (isActive) {
+                if (refreshRequested <= refreshCompleted) return
+                startInFlight = true
+                refreshGeneration = lifecycleGeneration
+            } else {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                restartGeneration = retryState.serviceReady()
+                restartGeneration?.let { startInFlight = true; lifecycleGeneration = it }
+            }
         }
-        // Run on background thread — Car API calls can block (connect, waitForConnected)
+        refreshGeneration?.let(::launchRefresh)
+        restartGeneration?.let(::launchStartAttempt)
+    }
+
+    private fun launchRefresh(generation: Long) {
         scope.launch {
             try {
-                connectToCar()
-                readStaticVehicleInfo()
-                registerProperties()
-                isActive = true
-                Log.i(TAG, "Vehicle data forwarding started")
-                DiagnosticLog.i("vhal", "Vehicle data forwarding started")
-                // Re-emit current data so collectors see isActive=true
-                _latestVehicleData.value = buildVehicleData()
+                do {
+                    val request = synchronized(this@VehicleDataForwarderImpl) { refreshRequested }
+                    if (!isStartCurrent(generation)) break
+                    readStaticVehicleInfo(generation)
+                    registerProperties(generation)
+                    synchronized(this@VehicleDataForwarderImpl) {
+                        if (isStartCurrent(generation)) refreshCompleted = request
+                    }
+                } while (synchronized(this@VehicleDataForwarderImpl) {
+                    isStartCurrent(generation) && refreshRequested > refreshCompleted
+                })
             } catch (e: Exception) {
-                val root = e.rootCause()
-                Log.w(TAG, "Failed to start vehicle data forwarding: ${root.message}")
-                DiagnosticLog.w("vhal", "Failed to start: ${root.javaClass.simpleName}: ${root.message}")
-                cleanup()
+                DiagnosticLog.w("vhal", "VHAL refresh failed: ${e.rootCause().message}")
             } finally {
-                startInFlight = false
+                cleanupAfterStartAttempt(generation, false)
             }
         }
     }
 
+    override fun start() {
+        val generation = synchronized(this) {
+            if (!desiredActive) reconnectAttempt = 0
+            desiredActive = true
+            if (isActive || startInFlight) {
+                retryState.request()
+                return
+            }
+            val retryGeneration = retryState.start() ?: return
+            startInFlight = true
+            lifecycleGeneration = retryGeneration
+            retryGeneration
+        }
+        launchStartAttempt(generation)
+    }
+
+    private fun launchStartAttempt(generation: Long) {
+        // Run on background thread — Car API calls can block (connect, waitForConnected).
+        // Every stage is fenced because stop() may run while this coroutine is blocked.
+        scope.launch {
+            val request = synchronized(this@VehicleDataForwarderImpl) {
+                requestedGrants = permissionGrants()
+                refreshRequested
+            }
+            var failed = false
+            try {
+                if (!isStartCurrent(generation)) return@launch
+                connectToCar()
+                if (!isStartCurrent(generation)) return@launch
+                readStaticVehicleInfo(generation)
+                if (!isStartCurrent(generation)) return@launch
+                val subscribed = registerProperties(generation)
+                check(VhalSubscriptionReadiness.mayActivate(subscribed)) {
+                    "No meaningful safety or energy VHAL property subscribed"
+                }
+                if (!isStartCurrent(generation)) return@launch
+
+                val activated = synchronized(this@VehicleDataForwarderImpl) {
+                    if (lifecycleGeneration == generation && desiredActive) {
+                        isActive = retryState.started(generation)
+                        isActive
+                    } else {
+                        false
+                    }
+                }
+                if (!activated) return@launch
+
+                synchronized(this@VehicleDataForwarderImpl) { reconnectAttempt = 0 }
+
+                Log.i(TAG, "Vehicle data forwarding started")
+                DiagnosticLog.i("vhal", "Vehicle data forwarding started")
+                // Re-emit current data so collectors see isActive=true
+                _latestVehicleData.value = buildVehicleData()
+                startHistoryPoller()
+            } catch (e: Exception) {
+                failed = true
+                val root = e.rootCause()
+                Log.w(TAG, "Failed to start vehicle data forwarding: ${root.message}")
+                DiagnosticLog.w("vhal", "Failed to start: ${root.javaClass.simpleName}: ${root.message}")
+            } finally {
+                synchronized(this@VehicleDataForwarderImpl) { refreshCompleted = maxOf(refreshCompleted, request) }
+                cleanupAfterStartAttempt(generation, failed)
+            }
+        }
+    }
+
+    private fun isStartCurrent(generation: Long): Boolean = synchronized(this) {
+        lifecycleGeneration == generation && desiredActive && startFailureGeneration != generation
+    }
+
+    private fun cleanupAfterStartAttempt(generation: Long, failed: Boolean) {
+        var cleaned = false
+        var nextGeneration: Long? = null
+        var refreshGeneration: Long? = null
+        var retryDelayMs: Long? = null
+        while (true) {
+            val mustClean = synchronized(this) {
+                val attemptFailed = failed || startFailureGeneration == generation
+                val stale = lifecycleGeneration != generation || !desiredActive
+                if (!cleaned && (attemptFailed || stale)) true else {
+                    // Retirement decision and lane handoff share ONE critical section.
+                    // stop/loss cannot slip between a healthy decision and handoff.
+                    if (startFailureGeneration == generation) startFailureGeneration = null
+                    startInFlight = false
+                    if (attemptFailed && !stale) retryDelayMs = retryState.failedAttemptCleaned(generation)
+                    val pendingGrant = refreshRequested > refreshCompleted
+                    if (desiredActive && !isActive && (stale || !attemptFailed || pendingGrant)) {
+                        nextGeneration = retryState.serviceReady()
+                        nextGeneration?.let {
+                            startInFlight = true; lifecycleGeneration = it; retryDelayMs = null
+                        }
+                    } else if (desiredActive && isActive && pendingGrant) {
+                        startInFlight = true
+                        refreshGeneration = lifecycleGeneration
+                    }
+                    false
+                }
+            }
+            if (!mustClean) break
+            // Keep the mutation lane reserved across captured-manager OS retirement,
+            // but never hold the state monitor across a blocking Binder operation.
+            cleanup()
+            cleaned = true
+        }
+        nextGeneration?.let(::launchStartAttempt)
+        refreshGeneration?.let(::launchRefresh)
+        retryDelayMs?.let { scheduleReconnectAfterCleanup(generation, it) }
+    }
+
+    private fun scheduleReconnectAfterCleanup(failedGeneration: Long, delayMs: Long) {
+        val job = synchronized(this) {
+            if (!desiredActive || isActive || startInFlight || lifecycleGeneration != failedGeneration) return
+            reconnectAttempt++
+            reconnectJob?.cancel()
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                delay(delayMs)
+                val next = synchronized(this@VehicleDataForwarderImpl) {
+                    if (!desiredActive || isActive || startInFlight || lifecycleGeneration != failedGeneration) return@launch
+                    val retryGeneration = retryState.retryTimerFired(failedGeneration) ?: return@launch
+                    startInFlight = true
+                    lifecycleGeneration = retryGeneration
+                    reconnectJob = null
+                    retryGeneration
+                }
+                launchStartAttempt(next)
+            }.also { reconnectJob = it }
+        }
+        job.start()
+        DiagnosticLog.i("vhal", "VHAL reconnect scheduled attempt=$reconnectAttempt delayMs=$delayMs")
+    }
+
     override fun stop() {
-        if (!isActive) return
-        cleanup()
-        isActive = false
-        Log.i(TAG, "Vehicle data forwarding stopped")
+        val retirement = synchronized(this) {
+            val old = lifecycleGeneration
+            desiredActive = false
+            isActive = false
+            retryState.stop()
+            reconnectJob?.cancel()
+            reconnectJob = null
+            reconnectAttempt = 0
+            lifecycleGeneration++
+            registrationGeneration++ // Fence the live proxy immediately, even if subscribe is blocked.
+            publishImmediate() // Publish the retired epoch before a blocked OS call can return.
+            if (startInFlight) null else {
+                startInFlight = true
+                old
+            }
+        }
+        retirement?.let { generation -> scope.launch { cleanupAfterStartAttempt(generation, false) } }
+        DiagnosticLog.i("vhal", "VHAL stop requested; serialized retirement pending")
     }
 
     private fun connectToCar() {
@@ -175,8 +396,8 @@ class VehicleDataForwarderImpl(
             throw IllegalStateException("android.car APIs not available")
         }
 
-        // Try single-arg createCar(Context) first, fall back to createCar(Context, Handler)
-        val car = try {
+        // Prefer the lifecycle-listener API so service death owns one bounded reconnect.
+        val car = createCarWithLifecycle(carClass) ?: try {
             carClass.getMethod("createCar", Context::class.java).invoke(null, context)
         } catch (_: NoSuchMethodException) {
             carClass.getMethod("createCar", Context::class.java, android.os.Handler::class.java)
@@ -204,18 +425,80 @@ class VehicleDataForwarderImpl(
 
         // Wait for connection (app_v1 waits up to 2s)
         if (!waitForConnected(car)) {
-            DiagnosticLog.i("vhal", "Car service did not report connected within timeout; continuing best-effort")
+            throw IllegalStateException("Car service did not report connected within timeout")
         }
-        carObject = car
+        synchronized(this) { carObject = car }
 
         // Get CarPropertyManager
         val propertyServiceName = carClass.getField("PROPERTY_SERVICE").get(null) as String
-        propertyManager = carClass.getMethod("getCarManager", String::class.java)
+        val manager = carClass.getMethod("getCarManager", String::class.java)
             .invoke(car, propertyServiceName)
             ?: throw IllegalStateException("CarPropertyManager is null")
+        synchronized(this) { propertyManager = manager }
 
         Log.i(TAG, "Connected to Car API via reflection")
         DiagnosticLog.i("vhal", "Connected to Car API")
+    }
+
+    private fun createCarWithLifecycle(carClass: Class<*>): Any? = runCatching {
+        val listenerClass = Class.forName("android.car.Car\$CarServiceLifecycleListener")
+        val generation = synchronized(this) { lifecycleGeneration }
+        val listener = java.lang.reflect.Proxy.newProxyInstance(
+            listenerClass.classLoader,
+            arrayOf(listenerClass),
+        ) { proxy, method, args ->
+            when (method.name) {
+                "onLifecycleChanged" -> {
+                    synchronized(this) {
+                        if (lifecycleGeneration == generation && carLifecycleProxy === proxy) {
+                            val ready = args?.getOrNull(1) as? Boolean ?: false
+                            if (ready) onCarServiceReady(args?.firstOrNull()) else onCarServiceLost(args?.firstOrNull())
+                        }
+                    }
+                    null
+                }
+                "toString" -> "OalCarServiceLifecycleListener"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.firstOrNull()
+                else -> null
+            }
+        }
+        val method = carClass.methods.first { candidate ->
+            candidate.name == "createCar" && candidate.parameterTypes.size == 4 &&
+                candidate.parameterTypes.last() == listenerClass
+        }
+        synchronized(this) { carLifecycleProxy = listener }
+        method.invoke(null, context, null, 2_000L, listener)
+    }.getOrNull()
+
+    private fun onCarServiceLost(lostCar: Any?) {
+        val retirement = synchronized(this) {
+            if (!desiredActive || (carObject != null && carObject !== lostCar)) return
+            val generation = lifecycleGeneration
+            if (isActive) retryState.serviceLost(generation)
+            isActive = false
+            startFailureGeneration = generation
+            registrationGeneration++
+            publishImmediate()
+            reconnectAttempt = 0
+            if (startInFlight) null else { startInFlight = true; generation }
+        }
+        DiagnosticLog.w("vhal", "Car service lost; serialized process-owned retirement pending")
+        retirement?.let { generation -> scope.launch { cleanupAfterStartAttempt(generation, true) } }
+    }
+
+    private fun onCarServiceReady(readyCar: Any?) {
+        val generation = synchronized(this) {
+            if (!desiredActive || isActive || startInFlight || (carObject != null && carObject !== readyCar)) return
+            reconnectJob?.cancel()
+            reconnectJob = null
+            reconnectAttempt = 0
+            val next = retryState.serviceReady() ?: return
+            startInFlight = true
+            lifecycleGeneration = next
+            next
+        }
+        launchStartAttempt(generation)
     }
 
     /** Poll isConnected() up to timeoutMs, matching app_v1's waitForConnected pattern. */
@@ -229,9 +512,13 @@ class VehicleDataForwarderImpl(
     }
 
     /** Read static vehicle info (make/model/year) — one-time, these don't change. */
-    private fun readStaticVehicleInfo() {
-        val pm = propertyManager ?: return
+    private fun readStaticVehicleInfo(lifecycle: Long) {
+        val pm = synchronized(this) {
+            if (!isStartCurrent(lifecycle)) return
+            propertyManager
+        } ?: return
         val pmClass = pm::class.java
+        if (context.checkSelfPermission("android.car.permission.CAR_INFO") != PackageManager.PERMISSION_GRANTED) return
 
         fun readStringProp(fieldName: String): String? {
             val propId = resolveIntConstant("android.car.VehiclePropertyIds", fieldName) ?: return null
@@ -257,9 +544,9 @@ class VehicleDataForwarderImpl(
             }
         }
 
-        carMake = readStringProp("INFO_MAKE")
-        carModel = readStringProp("INFO_MODEL")
-        carYear = readIntProp("INFO_MODEL_YEAR")?.toString()
+        val make = if (synchronized(this) { carMake == null }) readStringProp("INFO_MAKE") else null
+        val model = if (synchronized(this) { carModel == null }) readStringProp("INFO_MODEL") else null
+        val year = if (synchronized(this) { carYear == null }) readIntProp("INFO_MODEL_YEAR")?.toString() else null
 
         // Read fuel type and EV connector arrays (Integer[] properties)
         fun readIntArrayProp(fieldName: String): List<Int>? {
@@ -279,11 +566,16 @@ class VehicleDataForwarderImpl(
             }
         }
 
-        fuelTypes = readIntArrayProp("INFO_FUEL_TYPE")
-        evConnectorTypes = readIntArrayProp("INFO_EV_CONNECTOR_TYPE")
-
-        if (carMake != null || carModel != null) {
-            DiagnosticLog.i("vhal", "Vehicle identity: $carMake $carModel $carYear fuel=$fuelTypes ev_conn=$evConnectorTypes")
+        val fuel = if (synchronized(this) { fuelTypes == null }) readIntArrayProp("INFO_FUEL_TYPE") else null
+        val connectors = if (synchronized(this) { evConnectorTypes == null }) readIntArrayProp("INFO_EV_CONNECTOR_TYPE") else null
+        synchronized(this) {
+            if (propertyManager !== pm || lifecycleGeneration != lifecycle || !isStartCurrent(lifecycle) ||
+                context.checkSelfPermission("android.car.permission.CAR_INFO") != PackageManager.PERMISSION_GRANTED) return
+            if (carMake == null) carMake = make
+            if (carModel == null) carModel = model
+            if (carYear == null) carYear = year
+            if (fuelTypes == null) fuelTypes = fuel
+            if (evConnectorTypes == null) evConnectorTypes = connectors
         }
     }
 
@@ -298,139 +590,254 @@ class VehicleDataForwarderImpl(
         return cause?.rootCause() ?: this
     }
 
-    private fun registerProperties() {
-        val pm = propertyManager ?: return
+    // Property definitions: fieldName → (permission, rateField)
+    private data class PropDef(val fieldName: String, val permission: String?, val rateField: String = "SENSOR_RATE_ONCHANGE")
+    private val properties = listOf(
+        PropDef("PERF_VEHICLE_SPEED", "android.car.permission.CAR_SPEED", "SENSOR_RATE_FAST"),
+        PropDef("GEAR_SELECTION", "android.car.permission.CAR_POWERTRAIN"),
+        PropDef("PARKING_BRAKE_ON", "android.car.permission.CAR_POWERTRAIN"),
+        PropDef("NIGHT_MODE", null),
+        PropDef("EV_BATTERY_LEVEL", "android.car.permission.CAR_ENERGY"),
+        PropDef("INFO_EV_BATTERY_CAPACITY", "android.car.permission.CAR_INFO"),
+        PropDef("ENV_OUTSIDE_TEMPERATURE", "android.car.permission.CAR_EXTERIOR_ENVIRONMENT"),
+        PropDef("EV_BATTERY_INSTANTANEOUS_CHARGE_RATE", "android.car.permission.CAR_ENERGY"),
+        PropDef("RANGE_REMAINING", "android.car.permission.CAR_ENERGY"),
+        PropDef("PERF_ENGINE_RPM", "android.car.permission.CAR_SPEED"),
+        PropDef("EV_CHARGE_PORT_OPEN", "android.car.permission.CAR_ENERGY_PORTS"),
+        PropDef("EV_CHARGE_PORT_CONNECTED", "android.car.permission.CAR_ENERGY_PORTS"),
+        PropDef("IGNITION_STATE", "android.car.permission.CAR_POWERTRAIN"),
+        // Extended EV / vehicle properties — may or may not be exposed by HAL
+        PropDef("DISTANCE_DISPLAY_UNITS", "android.car.permission.READ_CAR_DISPLAY_UNITS"),
+        PropDef("EV_CHARGE_STATE", "android.car.permission.CAR_ENERGY"),
+        PropDef("EV_CHARGE_TIME_REMAINING", "android.car.permission.CAR_ENERGY"),
+        PropDef("EV_CURRENT_BATTERY_CAPACITY", "android.car.permission.CAR_ENERGY"),
+        PropDef("EV_BATTERY_AVERAGE_TEMPERATURE", "android.car.permission.CAR_ENERGY"),
+        PropDef("EV_CHARGE_PERCENT_LIMIT", "android.car.permission.CAR_ENERGY"),
+        PropDef("EV_CHARGE_CURRENT_DRAW_LIMIT", "android.car.permission.CAR_ENERGY"),
+        PropDef("EV_BRAKE_REGENERATION_LEVEL", "android.car.permission.CAR_POWERTRAIN"),
+        PropDef("EV_STOPPING_MODE", "android.car.permission.CAR_POWERTRAIN"),
+        // Round-6 additions — see recon_dump/gm-aaos-recon.md §14
+        PropDef("PERF_ODOMETER", "android.car.permission.CAR_MILEAGE"),
+        PropDef("TIRE_PRESSURE", "android.car.permission.CAR_TIRES"),
+        PropDef("ABS_ACTIVE", "android.car.permission.CAR_DYNAMICS_STATE"),
+        PropDef("TRACTION_CONTROL_ACTIVE", "android.car.permission.CAR_DYNAMICS_STATE"),
+    )
+
+    private fun registerProperties(lifecycle: Long): Set<String> {
+        val pm = synchronized(this) {
+            if (!isStartCurrent(lifecycle)) return emptySet()
+            propertyManager
+        } ?: return emptySet()
         val pmClass = pm::class.java
 
         // Resolve callback interface ONCE and create ONE shared proxy (app_v1 pattern)
-        val callbackInterface = try {
+        val callbackInterface = callbackProxy?.javaClass?.interfaces?.firstOrNull() ?: try {
             Class.forName("android.car.hardware.property.CarPropertyManager\$CarPropertyEventCallback")
         } catch (e: ClassNotFoundException) {
             DiagnosticLog.w("vhal", "CarPropertyEventCallback class not found")
-            return
+            return emptySet()
         }
-        callbackProxy = createCallbackProxy(callbackInterface)
-
-        // Property definitions: fieldName → (permission, rateField)
-        data class PropDef(val fieldName: String, val permission: String?, val rateField: String = "SENSOR_RATE_ONCHANGE")
-        val properties = listOf(
-            PropDef("PERF_VEHICLE_SPEED", "android.car.permission.CAR_SPEED", "SENSOR_RATE_FAST"),
-            PropDef("GEAR_SELECTION", "android.car.permission.CAR_POWERTRAIN"),
-            PropDef("PARKING_BRAKE_ON", "android.car.permission.CAR_POWERTRAIN"),
-            PropDef("NIGHT_MODE", null),
-            PropDef("EV_BATTERY_LEVEL", "android.car.permission.CAR_ENERGY"),
-            PropDef("INFO_EV_BATTERY_CAPACITY", "android.car.permission.CAR_INFO"),
-            PropDef("ENV_OUTSIDE_TEMPERATURE", "android.car.permission.CAR_EXTERIOR_ENVIRONMENT"),
-            PropDef("EV_BATTERY_INSTANTANEOUS_CHARGE_RATE", "android.car.permission.CAR_ENERGY"),
-            PropDef("RANGE_REMAINING", "android.car.permission.CAR_ENERGY"),
-            PropDef("PERF_ENGINE_RPM", "android.car.permission.CAR_SPEED"),
-            PropDef("EV_CHARGE_PORT_OPEN", "android.car.permission.CAR_ENERGY_PORTS"),
-            PropDef("EV_CHARGE_PORT_CONNECTED", "android.car.permission.CAR_ENERGY_PORTS"),
-            PropDef("IGNITION_STATE", "android.car.permission.CAR_POWERTRAIN"),
-            // Extended EV / vehicle properties — may or may not be exposed by HAL
-            PropDef("DISTANCE_DISPLAY_UNITS", "android.car.permission.READ_CAR_DISPLAY_UNITS"),
-            PropDef("EV_CHARGE_STATE", "android.car.permission.CAR_ENERGY"),
-            PropDef("EV_CHARGE_TIME_REMAINING", "android.car.permission.CAR_ENERGY"),
-            PropDef("EV_CURRENT_BATTERY_CAPACITY", "android.car.permission.CAR_ENERGY"),
-            PropDef("EV_BATTERY_AVERAGE_TEMPERATURE", "android.car.permission.CAR_ENERGY"),
-            PropDef("EV_CHARGE_PERCENT_LIMIT", "android.car.permission.CAR_ENERGY"),
-            PropDef("EV_CHARGE_CURRENT_DRAW_LIMIT", "android.car.permission.CAR_ENERGY"),
-            PropDef("EV_BRAKE_REGENERATION_LEVEL", "android.car.permission.CAR_POWERTRAIN"),
-            PropDef("EV_STOPPING_MODE", "android.car.permission.CAR_POWERTRAIN"),
-        )
-
+        val (callback, generation) = synchronized(this) {
+            if (!isStartCurrent(lifecycle) || propertyManager !== pm) return emptySet()
+            if (callbackProxy == null) callbackProxy = createCallbackProxy(callbackInterface)
+            checkNotNull(callbackProxy) to registrationGeneration
+        }
+        fun current(): Boolean = desiredActive && propertyManager === pm && callbackProxy === callback &&
+            registrationGeneration == generation && lifecycleGeneration == lifecycle && startFailureGeneration != lifecycle
+        val grants = permissionGrants()
+        synchronized(this) { if (requestedGrants == null) requestedGrants = grants }
+        val authorizedBefore = synchronized(this) {
+            subscribedNames.filterTo(mutableSetOf()) { _propertyStatus[it] == "subscribed" }
+        }
         var subscribed = 0
+        val registeredAdditions = mutableSetOf<String>()
         for (prop in properties) {
-            // Resolve property ID from VehiclePropertyIds at runtime (app_v1 pattern)
-            val propId = resolveIntConstant("android.car.VehiclePropertyIds", prop.fieldName)
-            if (propId == null) {
-                DiagnosticLog.d("vhal", "${prop.fieldName}: not in this SDK")
-                _propertyStatus[prop.fieldName] = "not_in_sdk"
-                continue
+            val propId = resolveIntConstant("android.car.VehiclePropertyIds", prop.fieldName) ?: continue
+            val granted = prop.permission == null || context.checkSelfPermission(prop.permission) == PackageManager.PERMISSION_GRANTED
+            var restore = false
+            val candidate = synchronized(this) {
+                if (!current()) return@synchronized false
+                if (!granted) {
+                    _propertyStatus[prop.fieldName] = "permission_denied:${prop.permission}"
+                    currentValues.remove(propId)
+                    evObservationMetadata.remove(prop.fieldName)
+                    attemptedGrants[propId] = false
+                    false
+                } else if (propId in trackedPropertyIds) {
+                    restore = _propertyStatus[prop.fieldName]?.startsWith("permission_denied") == true
+                    restore
+                } else if (attemptedGrants[propId] == true) false
+                else { attemptedGrants[propId] = true; true }
             }
-
-            // Check permission before subscribing
-            if (prop.permission != null && context.checkSelfPermission(prop.permission) != PackageManager.PERMISSION_GRANTED) {
-                DiagnosticLog.i("vhal", "${prop.fieldName}: permission not granted (${prop.permission})")
-                _propertyStatus[prop.fieldName] = "permission_denied:${prop.permission}"
-                continue
-            }
-
-            // Check if property is exposed by this vehicle's HAL
-            val config = try {
-                pmClass.getMethod("getCarPropertyConfig", Int::class.javaPrimitiveType)
-                    .invoke(pm, propId)
-            } catch (t: Throwable) {
-                DiagnosticLog.d("vhal", "${prop.fieldName}: config lookup failed: ${t.rootCause().message}")
-                null
-            }
-            if (config == null) {
-                DiagnosticLog.i("vhal", "${prop.fieldName}: not exposed by this vehicle/HAL")
-                _propertyStatus[prop.fieldName] = "not_exposed"
-                continue
-            }
-
-            // Add to tracked set BEFORE initial read so handleChangeEvent doesn't discard it.
-            // Static properties (e.g., INFO_EV_BATTERY_CAPACITY) never get callback updates,
-            // so the initial read is their only chance to populate currentValues.
-            trackedPropertyIds.add(propId)
-
-            // Read initial value
-            try {
-                val pv = pmClass.getMethod("getProperty", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                    .invoke(pm, propId, 0)
-                if (pv != null) {
-                    val initVal = try { pv.javaClass.getMethod("getValue").invoke(pv) } catch (_: Throwable) { null }
-                    DiagnosticLog.d("vhal", "${prop.fieldName}: initial read = $initVal")
-                    handleChangeEvent(pv)
-                } else {
-                    DiagnosticLog.d("vhal", "${prop.fieldName}: initial read returned null")
+            if (!candidate) continue
+            if (restore) {
+                val pv = runCatching {
+                    pmClass.getMethod("getProperty", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                        .invoke(pm, propId, 0)
+                }.getOrNull()
+                synchronized(this) {
+                    if (current() && propertyPermitted(propId)) {
+                        // A concurrently delivered callback outranks this recovery read.
+                        if (pv != null && evObservationMetadata[prop.fieldName] == null) handleChangeEvent(pv)
+                        _propertyStatus[prop.fieldName] = "subscribed"
+                    }
                 }
-            } catch (t: Throwable) {
-                DiagnosticLog.d("vhal", "${prop.fieldName}: initial read: ${t.rootCause().javaClass.simpleName}: ${t.rootCause().message}")
+                continue
             }
-
-            // Subscribe using shared callback (app_v1's subscribe pattern)
-            val ok = subscribe(pm, callbackInterface, callbackProxy!!, propId, prop.rateField)
-            if (ok) {
-                subscribed++
-                _propertyStatus[prop.fieldName] = "subscribed"
-                DiagnosticLog.d("vhal", "${prop.fieldName}: subscribed")
-            } else {
-                _propertyStatus[prop.fieldName] = "rejected"
-                DiagnosticLog.w("vhal", "${prop.fieldName}: subscription rejected")
+            val config = runCatching {
+                pmClass.getMethod("getCarPropertyConfig", Int::class.javaPrimitiveType).invoke(pm, propId)
+            }.getOrNull()
+            if (config == null) {
+                synchronized(this) { if (current()) _propertyStatus[prop.fieldName] = "not_exposed" }
+                continue
+            }
+            val changeMode = runCatching {
+                config.javaClass.getMethod("getChangeMode").invoke(config) as? Int
+            }.getOrNull()?.takeIf { it in 0..2 }
+            synchronized(this) {
+                if (!current()) return@synchronized
+                if (changeMode == null) propertyChangeModes.remove(propId)
+                else propertyChangeModes[propId] = changeMode
+            }
+            // Initial values remain private until this exact subscription succeeds.
+            val initial = runCatching {
+                pmClass.getMethod("getProperty", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    .invoke(pm, propId, 0)
+            }.getOrNull()
+            val reserved = synchronized(this) {
+                if (!current()) false else {
+                    beginSafetySubscription(propId, generation)
+                    initial?.let {
+                        val value = runCatching { it.javaClass.getMethod("getValue").invoke(it) }.getOrNull()
+                        bufferedSafetyObservations[propId] = BufferedSafetyObservation(value,
+                            observationFrom(it, propId, authoritative = false))
+                    }
+                    true
+                }
+            }
+            if (!reserved) break
+            val ok = subscribe(pm, callbackInterface, callback, propId, prop.rateField)
+            synchronized(this) {
+                if (!current()) return@synchronized
+                val stillGranted = prop.permission == null || context.checkSelfPermission(prop.permission) == PackageManager.PERMISSION_GRANTED
+                if (ok) {
+                    trackedPropertyIds.add(propId)
+                    subscribedNames += prop.fieldName
+                    registeredAdditions += prop.fieldName
+                    if (stillGranted) {
+                        commitSafetySubscription(propId, generation)
+                        _propertyStatus[prop.fieldName] = "subscribed"
+                        subscribed++
+                    } else {
+                        pendingSafetySubscriptions.remove(propId)
+                        bufferedSafetyObservations.remove(propId)
+                        _propertyStatus[prop.fieldName] = "permission_denied:${prop.permission}"
+                        attemptedGrants[propId] = false
+                    }
+                } else {
+                    rejectSafetySubscription(propId)
+                    _propertyStatus[prop.fieldName] = "rejected"
+                }
             }
         }
-
         Log.i(TAG, "Subscribed to $subscribed/${properties.size} vehicle properties")
         DiagnosticLog.i("vhal", "Subscribed to $subscribed/${properties.size} vehicle properties")
         DiagnosticLog.i("vhal", "currentValues after subscription: ${currentValues.size} entries")
 
-        // Fire initial data with all values populated from initial reads.
-        // Reset lastSendTime to bypass throttle — earlier throttled sends during
-        // subscription may have sent incomplete data (missing EV battery values).
-        if (currentValues.isNotEmpty()) {
-            lastSendTime = 0L  // force send regardless of throttle
-            val data = buildVehicleData()
-            _latestVehicleData.value = data
-            sendMessage(data)
+        refreshEvStatusReads(pm, generation, lifecycle)
+
+        synchronized(this) {
+            if (current()) {
+                // Authorization can change after an earlier property's successful
+                // commit while a later Binder call blocks. Recheck the full pass.
+                properties.forEach { prop ->
+                    val id = VEHICLE_PROPERTY_ID_FALLBACK[prop.fieldName] ?: return@forEach
+                    if (!propertyPermitted(id)) {
+                        currentValues.remove(id)
+                        evObservationMetadata.remove(prop.fieldName)
+                        _propertyStatus[prop.fieldName] = "permission_denied:${prop.permission}"
+                        attemptedGrants[id] = false
+                    }
+                }
+                val authorized = subscribedNames.filterTo(mutableSetOf()) { _propertyStatus[it] == "subscribed" }
+                // Missing static INFO stays retryable, but an unchanged recovery pass
+                // is not a new raw observation for the process learner/recorder.
+                // Keep startup and authorization transitions even without a value;
+                // real observations (including equal values) differ by metadata.
+                if (!isActive || authorized != authorizedBefore || buildVehicleData() != _latestVehicleData.value) {
+                    publishImmediate()
+                }
+                DiagnosticLog.i("vhal", "VHAL refresh completed generation=$generation registeredAdded=$registeredAdditions total=${trackedPropertyIds.size} authorized=${subscribedNames.filter { _propertyStatus[it] == "subscribed" }} staticMissing=${staticInfoMissing()}")
+            }
+            return subscribedNames.filterTo(mutableSetOf()) { _propertyStatus[it] == "subscribed" }
+        }
+    }
+
+    /** AVAILABLE on-change callbacks are not a status heartbeat: Car API may omit status-only events. */
+    private fun evStatusReadDue(): Boolean = CARPLAY_EV_PROPERTIES.any { name ->
+        val id = VEHICLE_PROPERTY_ID_FALLBACK.getValue(name)
+        val observation = evObservationMetadata[name]
+        id in trackedPropertyIds && propertyChangeModes[id] in setOf(0, 1) &&
+            (observation == null || SystemClock.elapsedRealtime() - observation.receivedElapsedMs >= EV_STATUS_READ_INTERVAL_MS)
+    }
+
+    /** Called only on the serialized start/refresh lane. Never hold the monitor across Binder. */
+    private fun refreshEvStatusReads(manager: Any, generation: Long, lifecycle: Long) {
+        for (name in CARPLAY_EV_PROPERTIES) {
+            val id = VEHICLE_PROPERTY_ID_FALLBACK.getValue(name)
+            val sequence = synchronized(this) {
+                if (!isStartCurrent(lifecycle) || propertyManager !== manager || registrationGeneration != generation ||
+                    id !in trackedPropertyIds || !propertyPermitted(id) || propertyChangeModes[id] !in setOf(0, 1)) return@synchronized null
+                val previous = evObservationMetadata[name]
+                if (previous != null && SystemClock.elapsedRealtime() - previous.receivedElapsedMs < EV_STATUS_READ_INTERVAL_MS) return@synchronized null
+                previous?.sequence ?: -1L
+            } ?: continue
+            val read = runCatching {
+                manager.javaClass.getMethod("getProperty", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    .invoke(manager, id, 0)
+            }.getOrNull()
+            synchronized(this) {
+                if (!isStartCurrent(lifecycle) || propertyManager !== manager || registrationGeneration != generation ||
+                    id !in trackedPropertyIds || !propertyPermitted(id) || (evObservationMetadata[name]?.sequence ?: -1L) != sequence) return@synchronized
+                // A newer callback/error always outranks an in-flight read, including read failure.
+                val observation = if (read != null) observationFrom(read, id, authoritative = true) else
+                    VehiclePropertyObservation(null, SystemClock.elapsedRealtime(), 1,
+                        registrationGeneration = generation, propertyId = id, subscriptionActive = true,
+                        sequence = observationSequence.incrementAndGet(), changeMode = propertyChangeModes[id])
+                val value = read?.let { runCatching { it.javaClass.getMethod("getValue").invoke(it) }.getOrNull() }
+                applySafetyObservation(id, value, observation)
+                // Publish this observation before the next Binder read can block. In particular,
+                // a known unavailable status must not leave the previous AVAILABLE StateFlow live.
+                publishImmediate()
+            }
         }
     }
 
     /** Create ONE shared callback proxy for all properties (app_v1 pattern). */
+    private var registrationGeneration = 0L
+
+    @Synchronized
     private fun createCallbackProxy(callbackInterface: Class<*>): Any {
+        val generation = ++registrationGeneration
         return java.lang.reflect.Proxy.newProxyInstance(
             callbackInterface.classLoader,
             arrayOf(callbackInterface),
         ) { proxy, method, args ->
             when (method.name) {
                 "onChangeEvent" -> {
-                    args?.firstOrNull()?.let(::handleChangeEvent)
+                    synchronized(this) {
+                        if (generation == registrationGeneration) {
+                            args?.firstOrNull()?.let { handleCallbackChange(generation, it) }
+                        }
+                    }
                     null
                 }
                 "onErrorEvent" -> {
                     val propertyId = (args?.getOrNull(0) as? Int) ?: -1
                     Log.w(TAG, "Property error callback for $propertyId")
+                    synchronized(this) {
+                        if (generation == registrationGeneration) handleCallbackError(generation, propertyId)
+                    }
                     null
                 }
                 "toString" -> "VehiclePropertyCallback"
@@ -507,35 +914,212 @@ class VehicleDataForwarderImpl(
     }
 
     /** Handle property change event — extracts propertyId from event (app_v1 pattern). */
+    @Synchronized
+    private fun handleInitialRead(propertyValue: Any) {
+        val propertyId = runCatching {
+            propertyValue.javaClass.getMethod("getPropertyId").invoke(propertyValue) as? Int
+        }.getOrNull() ?: return
+        val value = runCatching { propertyValue.javaClass.getMethod("getValue").invoke(propertyValue) }.getOrNull()
+        if (value != null) currentValues[propertyId] = value
+        VEHICLE_PROPERTY_ID_FALLBACK.entries.firstOrNull { it.value == propertyId }?.key?.let { name ->
+            evObservationMetadata[name] = observationFrom(propertyValue, propertyId, authoritative = false)
+        }
+    }
+
+    @Synchronized
+    private fun promoteSubscribedInitialRead(propertyId: Int, propertyValue: Any) {
+        trackedPropertyIds.add(propertyId)
+        handleChangeEvent(propertyValue)
+    }
+
+    private fun isSafetyProperty(propertyId: Int): Boolean =
+        propertyId == VEHICLE_PROPERTY_ID_FALLBACK["GEAR_SELECTION"] ||
+            propertyId == VEHICLE_PROPERTY_ID_FALLBACK["IGNITION_STATE"]
+
+    @Synchronized
+    private fun beginSafetySubscription(propertyId: Int, generation: Long) {
+        if (generation != registrationGeneration) return
+        pendingSafetySubscriptions[propertyId] = generation
+        bufferedSafetyObservations.remove(propertyId)
+    }
+
+    @Synchronized
+    private fun commitSafetySubscription(propertyId: Int, generation: Long) {
+        if (generation != registrationGeneration ||
+            pendingSafetySubscriptions[propertyId] != generation
+        ) return
+        pendingSafetySubscriptions.remove(propertyId)
+        trackedPropertyIds.add(propertyId)
+        val name = VEHICLE_PROPERTY_ID_FALLBACK.entries.firstOrNull { it.value == propertyId }?.key ?: return
+        val initial = evObservationMetadata[name]
+        val buffered = bufferedSafetyObservations.remove(propertyId)
+        val newest = when {
+            buffered == null -> initial?.let { BufferedSafetyObservation(currentValues[propertyId], it) }
+            initial == null || buffered.observation.sequence > initial.sequence -> buffered
+            else -> BufferedSafetyObservation(currentValues[propertyId], initial)
+        } ?: return
+        applySafetyObservation(propertyId, newest.value, newest.observation.copy(
+            registrationGeneration = generation, subscriptionActive = true))
+        if (isSafetyProperty(propertyId)) publishImmediate()
+    }
+
+    @Synchronized
+    private fun handleCallbackChange(generation: Long, propertyValue: Any) {
+        val propertyId = runCatching {
+            propertyValue.javaClass.getMethod("getPropertyId").invoke(propertyValue) as? Int
+        }.getOrNull() ?: return
+        if (pendingSafetySubscriptions[propertyId] == generation) {
+            val value = runCatching { propertyValue.javaClass.getMethod("getValue").invoke(propertyValue) }.getOrNull()
+            val observation = observationFrom(propertyValue, propertyId, authoritative = true)
+                .copy(registrationGeneration = generation)
+            val previous = bufferedSafetyObservations[propertyId]
+            if (previous == null || observation.sequence > previous.observation.sequence) {
+                bufferedSafetyObservations[propertyId] = BufferedSafetyObservation(value, observation)
+            }
+            return
+        }
+        if (propertyPermitted(propertyId)) handleChangeEvent(propertyValue)
+    }
+
+    private fun propertyPermitted(propertyId: Int): Boolean {
+        val permission = properties.firstOrNull {
+            VEHICLE_PROPERTY_ID_FALLBACK[it.fieldName] == propertyId
+        }?.permission ?: return true
+        return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    @Synchronized
+    private fun handleCallbackError(generation: Long, propertyId: Int) {
+        if (pendingSafetySubscriptions[propertyId] == generation) {
+            val observation = VehiclePropertyObservation(
+                timestampElapsedNanos = SystemClock.elapsedRealtimeNanos(),
+                receivedElapsedMs = SystemClock.elapsedRealtime(),
+                status = 1,
+                registrationGeneration = generation,
+                propertyId = propertyId,
+                subscriptionActive = true,
+                sequence = observationSequence.incrementAndGet(),
+            )
+            val previous = bufferedSafetyObservations[propertyId]
+            if (previous == null || observation.sequence > previous.observation.sequence) {
+                bufferedSafetyObservations[propertyId] = BufferedSafetyObservation(null, observation)
+            }
+            return
+        }
+        if (propertyPermitted(propertyId)) handleErrorEvent(propertyId)
+    }
+
+    @Synchronized
+    private fun rejectSafetySubscription(propertyId: Int) {
+        pendingSafetySubscriptions.remove(propertyId)
+        bufferedSafetyObservations.remove(propertyId)
+        trackedPropertyIds.remove(propertyId)
+        currentValues.remove(propertyId)
+        VEHICLE_PROPERTY_ID_FALLBACK.entries.firstOrNull { it.value == propertyId }?.key?.let(evObservationMetadata::remove)
+    }
+
+    private fun observationFrom(propertyValue: Any, propertyId: Int, authoritative: Boolean): VehiclePropertyObservation {
+        val value = runCatching { propertyValue.javaClass.getMethod("getValue").invoke(propertyValue) }.getOrNull()
+        return VehiclePropertyObservation(
+            timestampElapsedNanos = if (value == null) null else runCatching {
+                propertyValue.javaClass.getMethod("getTimestamp").invoke(propertyValue) as? Long
+            }.getOrNull(),
+            receivedElapsedMs = SystemClock.elapsedRealtime(),
+            status = runCatching { propertyValue.javaClass.getMethod("getStatus").invoke(propertyValue) as? Int }.getOrNull(),
+            registrationGeneration = registrationGeneration.takeIf { authoritative },
+            propertyId = propertyId,
+            subscriptionActive = authoritative,
+            sequence = observationSequence.incrementAndGet(),
+            changeMode = propertyChangeModes[propertyId],
+        )
+    }
+
+    @Synchronized
     private fun handleChangeEvent(propertyValue: Any) {
         try {
             val propertyId = propertyValue.javaClass.getMethod("getPropertyId").invoke(propertyValue) as? Int ?: return
             if (propertyId !in trackedPropertyIds) return
-            val value = propertyValue.javaClass.getMethod("getValue").invoke(propertyValue) ?: return
-            DiagnosticLog.d("vhal", "prop 0x${propertyId.toString(16)}: $value")
-
-            // Detect ignition state transitions to ON(4)/START(5) for wake signaling
-            val ignitionId = VEHICLE_PROPERTY_ID_FALLBACK["IGNITION_STATE"]
-            if (propertyId == ignitionId && value is Int) {
-                val prev = previousIgnitionState
-                previousIgnitionState = value
-                // IGNITION_STATE: 0=UNDEFINED, 1=LOCK, 2=OFF, 3=ACC, 4=ON, 5=START
-                if (prev != null && prev < 4 && value >= 4) {
-                    Log.i(TAG, "Ignition ON detected (was $prev, now $value)")
-                    DiagnosticLog.i("vhal", "Ignition ON detected ($prev → $value)")
-                    onIgnitionOn?.invoke(value)
+            // Observe raw availability without filtering ordinary telemetry values.
+            // Safety values are fail-closed and published immediately.
+            val value = runCatching { propertyValue.javaClass.getMethod("getValue").invoke(propertyValue) }.getOrNull()
+            val observation = observationFrom(propertyValue, propertyId, authoritative = true)
+            if (isSafetyProperty(propertyId)) {
+                applySafetyObservation(propertyId, value, observation)
+                if (value != null && observation.status == 0) {
+                    DiagnosticLog.d("vhal", "prop 0x${propertyId.toString(16)}: $value")
+                    processSafetyEdge(propertyId, value)
                 }
+                publishImmediate()
+                return
             }
-
-            // Edge-log a small set of life-cycle-relevant transitions at INFO
-            // so postmortem captures show when the car's state actually changed
-            // (vs the high-cadence DEBUG line above which is one-per-tick).
+            VEHICLE_PROPERTY_ID_FALLBACK.entries.firstOrNull { it.value == propertyId }?.key?.let { name ->
+                evObservationMetadata[name] = observation
+            }
+            val carPlayEv = CARPLAY_EV_PROPERTIES.any { VEHICLE_PROPERTY_ID_FALLBACK[it] == propertyId }
+            if (value == null) {
+                if (carPlayEv) publishImmediate() // Revoke even when there is no meaningful value to forward.
+                return
+            }
+            DiagnosticLog.d("vhal", "prop 0x${propertyId.toString(16)}: $value")
             edgeLog(propertyId, value)
-
             currentValues[propertyId] = value
-            throttledSend()
+            if (carPlayEv) publishImmediate() else throttledSend()
         } catch (e: Throwable) {
             Log.w(TAG, "handleChangeEvent: ${e.rootCause().message}")
+        }
+    }
+
+    @Synchronized
+    private fun applySafetyObservation(
+        propertyId: Int,
+        value: Any?,
+        observation: VehiclePropertyObservation,
+    ) {
+        val name = VEHICLE_PROPERTY_ID_FALLBACK.entries.firstOrNull { it.value == propertyId }?.key ?: return
+        evObservationMetadata[name] = observation
+        if (value != null && observation.status == 0) currentValues[propertyId] = value
+        else currentValues.remove(propertyId)
+    }
+
+    private fun processSafetyEdge(propertyId: Int, value: Any) {
+        val ignitionId = VEHICLE_PROPERTY_ID_FALLBACK["IGNITION_STATE"]
+        if (propertyId == ignitionId && value is Int) {
+            val prev = previousIgnitionState
+            previousIgnitionState = value
+            if (prev != null && prev < 4 && value >= 4) {
+                Log.i(TAG, "Ignition ON detected (was $prev, now $value)")
+                DiagnosticLog.i("vhal", "Ignition ON detected ($prev → $value)")
+                onIgnitionOn?.invoke(value)
+            }
+        }
+        edgeLog(propertyId, value)
+    }
+
+    @Synchronized
+    private fun publishImmediate() {
+        lastSendTime = System.currentTimeMillis()
+        val data = buildVehicleData()
+        _latestVehicleData.value = data
+        sendMessage(data)
+    }
+
+    @Synchronized
+    private fun handleErrorEvent(propertyId: Int) {
+        if (propertyId !in trackedPropertyIds) return
+        val name = VEHICLE_PROPERTY_ID_FALLBACK.entries.firstOrNull { it.value == propertyId }?.key ?: return
+        currentValues.remove(propertyId)
+        evObservationMetadata[name] = VehiclePropertyObservation(
+            timestampElapsedNanos = SystemClock.elapsedRealtimeNanos(),
+            receivedElapsedMs = SystemClock.elapsedRealtime(),
+            status = 1,
+            registrationGeneration = registrationGeneration,
+            propertyId = propertyId,
+            subscriptionActive = true,
+            sequence = observationSequence.incrementAndGet(),
+        )
+        if (isSafetyProperty(propertyId)) publishImmediate() else {
+            lastSendTime = 0L
+            throttledSend()
         }
     }
 
@@ -564,6 +1148,11 @@ class VehicleDataForwarderImpl(
                 val v = value as? Int ?: return
                 if (lastLoggedGear != v) {
                     DiagnosticLog.i("vhal", "GEAR_SELECTION → ${gearToString(v)} ($v) [was ${lastLoggedGear ?: "?"}]")
+                    // Explicit PARKED marker (gear 4 == P per VehicleGear)
+                    // so shutdown-side log analysis has a clear anchor.
+                    if (v == 4 && lastLoggedGear != null) {
+                        DiagnosticLog.i("vhal", "PARKED")
+                    }
                     lastLoggedGear = v
                 }
             }
@@ -606,6 +1195,7 @@ class VehicleDataForwarderImpl(
         sendMessage(data)
     }
 
+    @Synchronized
     private fun buildVehicleData(): ControlMessage.VehicleData {
         // Resolve property IDs from VehiclePropertyIds (same runtime resolution as registration)
         fun propId(name: String): Int? = resolveIntConstant("android.car.VehiclePropertyIds", name)
@@ -648,7 +1238,9 @@ class VehicleDataForwarderImpl(
         } else null
 
         val ambientTemp = tempId?.let { currentValues[it] as? Float }
-        val chargeRate = chargeRateId?.let { currentValues[it] as? Float }
+        val chargeRate = EvEnergyValuePolicy.instantaneousMilliwattsToWatts(
+            chargeRateId?.let { currentValues[it] as? Float },
+        )
         val rangeRemaining = rangeId?.let { (currentValues[it] as? Float)?.let { v -> v / 1000f } } // m → km
         val rpmRaw = rpmId?.let { currentValues[it] as? Float }
         val rpmE3 = rpmRaw?.let { (it * 1000).toInt() }
@@ -668,8 +1260,31 @@ class VehicleDataForwarderImpl(
         val evRegenLevel = regenId?.let { currentValues[it] as? Int }
         val evStoppingMode = stopModeId?.let { currentValues[it] as? Int }
 
+        // Round-6 additions
+        val odometerKm = propId("PERF_ODOMETER")?.let { (currentValues[it] as? Float)?.let { v -> v / 1000f } }
+        val tirePressures = propId("TIRE_PRESSURE")?.let { id ->
+            // TIRE_PRESSURE is per-area (one float per wheel). Per-area cache
+            // entries arrive keyed by combined propId|areaId — until that
+            // routing lands, surface whichever single scalar is present so
+            // the diag screen can at least show one value.
+            (currentValues[id] as? Float)?.let { listOf(it) }
+        }
+        val absActive = propId("ABS_ACTIVE")?.let { currentValues[it] as? Boolean }
+        val tcActive = propId("TRACTION_CONTROL_ACTIVE")?.let { currentValues[it] as? Boolean }
+
+        // HistoryProvider — latest sample (or null when patched / unavailable).
+        // Cached snapshot is refreshed by historyPoller every 5s; we just read.
+        val motorPowerSnapshot = latestMotorPowerSnapshot
+        val motorPowerW = motorPowerSnapshot?.value
+        val motorTorqueNm = latestMotorTorqueNm
+
         // Derive driving status: in a drive gear (not P/N/Unknown)
         val driving = gearInt != null && gearInt !in listOf(0, 1, 4)
+
+        val observations = HashMap(evObservationMetadata)
+        motorPowerSnapshot?.observation?.let {
+            observations.putAll(mapOf(EvLearnedRateEstimator.MOTOR_POWER_OBSERVATION to it))
+        }
 
         return ControlMessage.VehicleData(
             speedKmh = speed,
@@ -682,7 +1297,7 @@ class VehicleDataForwarderImpl(
             fuelLevelPct = null,
             rangeKm = rangeRemaining,
             lowFuel = null,
-            odometerKm = null,
+            odometerKm = odometerKm,
             ambientTempC = ambientTemp,
             steeringAngleDeg = null,
             headlight = null,
@@ -708,8 +1323,60 @@ class VehicleDataForwarderImpl(
             carModel = carModel,
             carYear = carYear,
             fuelTypes = fuelTypes,
-            evConnectorTypes = evConnectorTypes
+            evConnectorTypes = evConnectorTypes,
+            tirePressuresKpa = tirePressures,
+            absActive = absActive,
+            tractionControlActive = tcActive,
+            evMotorPowerW = motorPowerW,
+            evMotorTorqueNm = motorTorqueNm,
+            evObservationMetadata = java.util.Collections.unmodifiableMap(observations),
+            vhalRegistrationGeneration = registrationGeneration,
         )
+    }
+
+    /**
+     * Polls com.gm.vehicleinfo.HistoryProvider every 5s for the latest motor
+     * power / torque samples. Silently no-ops if the provider is patched.
+     * See recon_dump/gm-aaos-recon.md §15 (Finding F.2).
+     */
+    private fun startHistoryPoller() {
+        evStatusPollerJob?.cancel()
+        evStatusPollerJob = scope.launch {
+            while (true) {
+                delay(EV_STATUS_READ_INTERVAL_MS)
+                requestSubscriptionRefresh("ev-status-read")
+            }
+        }
+        historyPollerJob?.cancel()
+        historyPollerJob = scope.launch {
+            val available = try {
+                com.openautolink.app.data.GmHistoryProviderRepository.isAvailable(context)
+            } catch (_: Throwable) { false }
+            if (!available) return@launch
+            while (true) {
+                try {
+                    val sample = com.openautolink.app.data.GmHistoryProviderRepository
+                        .latestMotorPowerSample(context)
+                    latestMotorPowerSnapshot = sample?.let {
+                        MotorPowerSnapshot(
+                            value = sample.value,
+                            observation = VehiclePropertyObservation(
+                                timestampElapsedNanos = sample.sourceElapsedNanos,
+                                receivedElapsedMs = SystemClock.elapsedRealtime(),
+                                status = 0,
+                                source = "history-provider-coherent",
+                            ),
+                        )
+                    }
+                    latestMotorTorqueNm = com.openautolink.app.data.GmHistoryProviderRepository
+                        .latestMotorTorqueNm(context)
+                } catch (_: Throwable) {
+                    latestMotorPowerSnapshot = null
+                    latestMotorTorqueNm = null
+                }
+                kotlinx.coroutines.delay(5_000L)
+            }
+        }
     }
 
     private fun gearToString(gear: Int): String = when (gear) {
@@ -733,31 +1400,39 @@ class VehicleDataForwarderImpl(
     }
 
     private fun cleanup() {
-        val pm = propertyManager
-        val callback = callbackProxy
-
-        // Unregister the shared callback (app_v1 pattern)
+        val retiredObjects = synchronized(this) {
+            registrationGeneration++
+            isActive = false
+            historyPollerJob?.cancel()
+            historyPollerJob = null
+            evStatusPollerJob?.cancel()
+            evStatusPollerJob = null
+            latestMotorPowerSnapshot = null
+            latestMotorTorqueNm = null
+            val objects = Triple(propertyManager, callbackProxy, carObject)
+            trackedPropertyIds.clear()
+            subscribedNames.clear()
+            attemptedGrants.clear()
+            pendingSafetySubscriptions.clear()
+            bufferedSafetyObservations.clear()
+            currentValues.clear()
+            _propertyStatus.clear()
+            evObservationMetadata.clear()
+            propertyChangeModes.clear()
+            callbackProxy = null
+            carLifecycleProxy = null
+            carObject = null
+            propertyManager = null
+            publishImmediate()
+            objects
+        }
+        val (pm, callback, car) = retiredObjects
         if (pm != null && callback != null) {
-            val iface = callback.javaClass.interfaces.firstOrNull()
-            if (iface != null) {
-                runCatching {
-                    pm.javaClass.getMethod("unsubscribePropertyEvents", iface).invoke(pm, callback)
-                }
-                runCatching {
-                    pm.javaClass.getMethod("unregisterCallback", iface).invoke(pm, callback)
-                }
+            callback.javaClass.interfaces.firstOrNull()?.let { iface ->
+                runCatching { pm.javaClass.getMethod("unsubscribePropertyEvents", iface).invoke(pm, callback) }
+                runCatching { pm.javaClass.getMethod("unregisterCallback", iface).invoke(pm, callback) }
             }
         }
-
-        // Disconnect car
-        runCatching {
-            carObject?.javaClass?.getMethod("disconnect")?.invoke(carObject)
-        }
-
-        trackedPropertyIds.clear()
-        currentValues.clear()
-        callbackProxy = null
-        carObject = null
-        propertyManager = null
+        runCatching { car?.javaClass?.getMethod("disconnect")?.invoke(car) }
     }
 }

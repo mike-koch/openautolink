@@ -48,6 +48,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,17 +69,42 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.openautolink.companion.R
 import com.openautolink.companion.CompanionPrefs
+import com.openautolink.companion.bluetooth.WppConfigBtClient
 import com.openautolink.companion.autostart.WifiJobService
+import com.openautolink.companion.diagnostics.UploadCredentialStore
 import com.openautolink.companion.service.CompanionService
 import com.openautolink.companion.ui.theme.OalGreen
 import com.openautolink.companion.ui.theme.OalOrange
 import com.openautolink.companion.ui.theme.OalRed
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+@SuppressLint("MissingPermission")
+private fun visibleWppNetworks(context: Context): List<WppVisibleNetwork> {
+    return try {
+        val wm = context.applicationContext
+            .getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+        @Suppress("DEPRECATION")
+        val scans = wm.scanResults.orEmpty().map { scan ->
+            WppVisibleNetwork(
+                ssid = scan.SSID.orEmpty(),
+                bssid = scan.BSSID.orEmpty(),
+                rssiDbm = scan.level,
+                frequencyMhz = scan.frequency,
+            )
+        }
+        selectWppNetworks(scans)
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
 
 @Composable
 fun MainScreen(
@@ -85,6 +112,7 @@ fun MainScreen(
     onStop: () -> Unit,
 ) {
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val prefs = remember {
         context.getSharedPreferences(CompanionPrefs.NAME, Context.MODE_PRIVATE)
     }
@@ -115,6 +143,7 @@ fun MainScreen(
     var carWifiEntries by remember {
         mutableStateOf(com.openautolink.companion.wifi.CarWifiEntry.loadAll(prefs))
     }
+    var wppConfigStatus by remember { mutableStateOf("") }
 
     fun saveAutoStartMode(mode: Int) {
         autoStartMode = mode
@@ -173,8 +202,13 @@ fun MainScreen(
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
             )
+            TextButton(
+                onClick = { uriHandler.openUri("https://buymeacoffee.com/mossyhub") },
+            ) {
+                Text("☕ Buy me a coffee")
+            }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
 
             // ── Status Card ────────────────────────────────────────
             StatusCard(isRunning, isConnected, statusText)
@@ -204,6 +238,43 @@ fun MainScreen(
 
             Spacer(Modifier.height(28.dp))
             HorizontalDivider()
+            Spacer(Modifier.height(20.dp))
+
+            // A normal saved profile can provide car-plan internet and Gearhead
+            // can reuse it when it already matches the advertised SSID/BSSID.
+            // Without a car data plan, the local-only WPP-owned association is
+            // usually cleaner. Explain the tradeoff instead of telling every
+            // user to remove the saved profile.
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                ),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "Saved car Wi-Fi profile",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Keeping a normal saved profile for the car's Wi-Fi is supported. " +
+                            "If the " +
+                            "car has an active data plan, Android can use that Wi-Fi " +
+                            "for internet and Android Auto can reuse the same association.\n\n" +
+                            "If the car has no internet, or duplicate entries cause " +
+                            "unreliable switching, forget only the manually saved one. " +
+                            "Bluetooth/WPP will still supply the credentials and create " +
+                            "a local-only projection connection; general internet stays " +
+                            "on cellular or another primary network.\n\n" +
+                            "MAC privacy settings apply to the normal saved profile. " +
+                            "The WPP app-scoped entry uses Android's automatic policy.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+
             Spacer(Modifier.height(20.dp))
 
             // ── Connection Mode ─────────────────────────────────────
@@ -354,7 +425,15 @@ fun MainScreen(
                 text = "ID: $phoneIdShort  (auto-generated, used by the car app to remember this phone)",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 4.dp),
+                modifier = Modifier.padding(top = 4.dp),
+            )
+            Text(
+                text = "Multiple phones: give every phone a unique Bluetooth device name. " +
+                    "That name is reported automatically when the car learns this phone's stable ID; " +
+                    "Friendly name is only the label shown in OAL.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
             )
 
             Spacer(Modifier.height(20.dp))
@@ -473,18 +552,40 @@ fun MainScreen(
             HorizontalDivider()
             Spacer(Modifier.height(20.dp))
 
-            // ── Car WiFi Config ────────────────────────────────────
-            CarWifiConfig(
-                entries = carWifiEntries,
-                onEntriesChanged = { updated ->
-                    carWifiEntries = updated
-                    com.openautolink.companion.wifi.CarWifiEntry.saveAll(prefs, updated)
-                },
+            WppWifiSendSection(
+                selectedBtMacs = selectedBtMacs,
+                status = wppConfigStatus,
+                onStatusChanged = { wppConfigStatus = it },
             )
 
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(20.dp))
             HorizontalDivider()
             Spacer(Modifier.height(20.dp))
+
+            // ── Car WiFi Config ────────────────────────────────────
+            //
+            // Hidden unless already configured. On Android Auto 17.4+ this feature
+            // is actively harmful: Android Auto joins the car's network itself as
+            // part of the Bluetooth handshake, so having the companion app request
+            // the same SSID makes the two contend for the radio and the connection
+            // drops every few seconds.
+            //
+            // Still rendered for anyone who has existing entries, so they can see
+            // and remove them rather than being stuck with settings they cannot
+            // reach.
+            if (carWifiEntries.isNotEmpty()) {
+                CarWifiConfig(
+                    entries = carWifiEntries,
+                    onEntriesChanged = { updated ->
+                        carWifiEntries = updated
+                        com.openautolink.companion.wifi.CarWifiEntry.saveAll(prefs, updated)
+                    },
+                )
+
+                Spacer(Modifier.height(28.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(20.dp))
+            }
 
             // ── File Logging ───────────────────────────────────────
             FileLoggingSection()
@@ -721,7 +822,7 @@ private fun BtDevicePickerDialog(
         onDismissRequest = onDismiss,
         title = { Text("Select Bluetooth Devices") },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 if (pairedDevices.isEmpty()) {
                     Text("No paired Bluetooth devices found.")
                 } else {
@@ -1005,6 +1106,7 @@ private fun CarWifiConfig(
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var showSetupGuide by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1031,6 +1133,19 @@ private fun CarWifiConfig(
             "even if this phone is currently on another network (e.g. home WiFi).",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(8.dp))
+
+    // Only reachable by users who configured this before it was hidden. Tell them
+    // why it should go, rather than leaving a setting that quietly breaks 17.4.
+    Text(
+        text = "Remove these entries if you are on Android Auto 17.4 or newer. " +
+            "Android Auto now joins the car's network itself during the Bluetooth " +
+            "handshake, and having this app do it too makes both compete for the " +
+            "same radio — the connection drops repeatedly.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
         modifier = Modifier.fillMaxWidth(),
     )
     Spacer(Modifier.height(8.dp))
@@ -1124,7 +1239,6 @@ private fun CarWifiConfig(
                 }
                 if (entries.isNotEmpty()) {
                     val isServiceRunning by CompanionService.isRunning.collectAsState()
-                    val context = androidx.compose.ui.platform.LocalContext.current
                     Button(
                         onClick = {
                             if (isServiceRunning) {
@@ -1169,6 +1283,143 @@ private fun CarWifiConfig(
         )
     }
 }
+
+@Composable
+private fun WppWifiSendSection(
+    selectedBtMacs: Set<String>,
+    status: String,
+    onStatusChanged: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var scannedNetworks by remember { mutableStateOf<List<WppVisibleNetwork>>(emptyList()) }
+    var showScanPicker by remember { mutableStateOf(false) }
+    var isSending by remember { mutableStateOf(false) }
+
+        Text(
+            text = "Send WPP WiFi to Car",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Use the phone's WiFi scan to pick the car hotspot SSID/BSSID, then send it to the selected car Bluetooth device over OpenAutoLink's custom RFCOMM side channel.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(12.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            ),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = if (selectedBtMacs.isEmpty()) {
+                        "Select at least one car Bluetooth device above before sending WiFi config."
+                    } else {
+                        "Selected car Bluetooth targets: ${selectedBtMacs.size}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selectedBtMacs.isEmpty()) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        scannedNetworks = visibleWppNetworks(context)
+                        showScanPicker = true
+                    },
+                    enabled = selectedBtMacs.isNotEmpty() && !isSending,
+                ) {
+                    Text(if (isSending) "Sending…" else "Scan & Send to Car")
+                }
+                if (status.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        if (showScanPicker) {
+            AlertDialog(
+                onDismissRequest = { showScanPicker = false },
+                title = { Text("Select visible WiFi") },
+                text = {
+                    Column {
+                        if (scannedNetworks.isEmpty()) {
+                            Text(
+                                "No visible WiFi networks found. Make sure the car hotspot is on and phone WiFi scan permissions are granted.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            scannedNetworks.take(20).forEach { network ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !isSending) {
+                                            if (isSending) return@clickable
+                                            isSending = true
+                                            showScanPicker = false
+                                            onStatusChanged("Sending ${network.ssid} / ${network.bssid} to selected car Bluetooth device(s)…")
+                                            scope.launch {
+                                                try {
+                                                    val result = WppConfigBtClient.sendToTargetCars(
+                                                        context = context,
+                                                        targetMacs = selectedBtMacs,
+                                                        ssid = network.ssid,
+                                                        bssid = network.bssid,
+                                                    )
+                                                    onStatusChanged(
+                                                        result.fold(
+                                                            onSuccess = { count ->
+                                                                "Sent ${network.ssid} / ${network.bssid} to $count selected car Bluetooth device(s)."
+                                                            },
+                                                            onFailure = { error ->
+                                                                "Send failed: ${error.message}"
+                                                            },
+                                                        )
+                                                    )
+                                                } catch (e: CancellationException) {
+                                                    onStatusChanged("Send cancelled.")
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    onStatusChanged("Send failed: ${e.message}")
+                                                } finally {
+                                                    isSending = false
+                                                }
+                                            }
+                                        }
+                                        .padding(vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = network.ssid,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = "${network.bssid}  •  Ch ${network.channelLabel}  •  ${network.bandLabel}  •  ${network.rssiDbm} dBm",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showScanPicker = false }) { Text("Close") }
+                },
+            )
+        }
+    }
 
 @Composable
 private fun CarWifiAddDialog(
@@ -1348,9 +1599,10 @@ private fun FileLoggingSection() {
 
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Logs persist as long as this toggle is on, regardless of " +
-                    "connection state. If no connection is ever made within 10 minutes " +
-                    "of enabling, logging auto-disables to prevent runaway files.\n\n" +
+                text = "Logs persist as long as this toggle is on, while the " +
+                    "service is running. If no connection is ever made within 10 minutes " +
+                    "of enabling, logging auto-disables to prevent runaway files " +
+                    "(unless \"Always log\" below is on).\n\n" +
                     "Recommended only for troubleshooting — turn this back off " +
                     "when you're done. Continuous file logging adds I/O overhead " +
                     "and can affect proxy throughput.\n\n" +
@@ -1358,6 +1610,253 @@ private fun FileLoggingSection() {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            // ── Always log (maintainer) ────────────────────────────────
+            // Persisted opt-in: keep logging on continuously across drives,
+            // disconnects, service restarts, and reboots — no 10-min idle
+            // auto-off. The transient toggle above is service-scoped and not
+            // persisted; this flag is, and the service auto-starts logging
+            // whenever it comes up while this is set.
+            val logPrefs = remember {
+                context.getSharedPreferences(CompanionPrefs.NAME, Context.MODE_PRIVATE)
+            }
+            var alwaysLog by remember {
+                mutableStateOf(
+                    logPrefs.getBoolean(
+                        CompanionPrefs.LOG_PERSIST_ENABLED,
+                        CompanionPrefs.DEFAULT_LOG_PERSIST_ENABLED,
+                    )
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Always log (maintainer)",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Switch(
+                    checked = alwaysLog,
+                    onCheckedChange = { on ->
+                        alwaysLog = on
+                        logPrefs.edit().putBoolean(CompanionPrefs.LOG_PERSIST_ENABLED, on).apply()
+                        if (on) {
+                            // Start logging right now (covers the case where the
+                            // service is already running), and ensure the service
+                            // is up so logging persists. Reuses the same atomic
+                            // ACTION_START + EXTRA_START_LOGGING piggyback.
+                            val running = isServiceRunning
+                            val service = getCompanionService(context)
+                            if (running && service != null) {
+                                service.startFileLogging()
+                            } else {
+                                val intent = android.content.Intent(context, CompanionService::class.java).apply {
+                                    action = CompanionService.ACTION_START
+                                    putExtra(CompanionService.EXTRA_START_LOGGING, true)
+                                }
+                                androidx.core.content.ContextCompat.startForegroundService(context, intent)
+                            }
+                        }
+                        // Turning OFF does not stop the current session's logging
+                        // (use the toggle above for that) — it only stops auto-start
+                        // on future service starts and re-arms the idle timeout.
+                    },
+                )
+            }
+            if (alwaysLog) {
+                Text(
+                    text = "Logging stays on continuously across drives, disconnects, " +
+                        "and service restarts until you turn this off — no 10-minute " +
+                        "auto-off. After a phone reboot it resumes as soon as the " +
+                        "service next starts (you open the app, or BT/WiFi auto-start fires).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = OalGreen,
+                )
+            }
+
+            // ── Verbose logcat capture (maintainer) ─────────────────────
+            // Default capture is filtered to OAL/WiFi tags, which can't show
+            // WHY Google's AA app (gearhead) drops a session. This opt-in
+            // captures ALL logcat so gearhead's own teardown reason is
+            // recorded. Takes effect on the NEXT logging session (toggle
+            // file logging off/on, or reconnect, to apply).
+            var verboseCapture by remember {
+                mutableStateOf(
+                    logPrefs.getBoolean(
+                        CompanionPrefs.LOG_VERBOSE_CAPTURE,
+                        CompanionPrefs.DEFAULT_LOG_VERBOSE_CAPTURE,
+                    )
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Verbose logcat (maintainer)",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Switch(
+                    checked = verboseCapture,
+                    onCheckedChange = { on ->
+                        verboseCapture = on
+                        logPrefs.edit().putBoolean(CompanionPrefs.LOG_VERBOSE_CAPTURE, on).apply()
+                    },
+                )
+            }
+            if (verboseCapture) {
+                Text(
+                    text = "Captures ALL device logcat (including Google's Android Auto " +
+                        "app) so we can see why it drops mid-session. Larger logs. " +
+                        "Applies to the next logging session — toggle file logging " +
+                        "off then on, or reconnect, to start a fresh verbose capture.\n\n" +
+                        "One-time setup (to see OTHER apps' logs, not just ours): grant " +
+                        "READ_LOGS via ADB —\n" +
+                        "adb shell pm grant com.openautolink.companion android.permission.READ_LOGS\n" +
+                        "then reboot the phone. Without it, capture still runs but only " +
+                        "records this app's own process.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = OalGreen,
+                )
+                // Say whether the grant actually took. Without this the only
+                // symptom is an absence — a capture that looks complete but
+                // contains one process, which reads like "Android Auto logged
+                // nothing" rather than "we were not allowed to see it".
+                val readLogsGranted = remember {
+                    context.checkSelfPermission(
+                        android.Manifest.permission.READ_LOGS
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }
+                Text(
+                    text = if (readLogsGranted) {
+                        "READ_LOGS is granted — Android Auto's own logs will be captured."
+                    } else {
+                        "READ_LOGS is NOT granted. Capture will contain only this " +
+                            "app's process, so Android Auto's own reason for dropping " +
+                            "a session will be missing."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+    }
+
+    // ── Log Upload (maintainer) ────────────────────────────────────────
+    // OFF by default. Uploads recent logs to the maintainer's own server.
+    // Also available as an "Upload Logs" action in the foreground notification.
+    val prefs = remember { context.getSharedPreferences(CompanionPrefs.NAME, Context.MODE_PRIVATE) }
+    var uploadEnabled by remember {
+        mutableStateOf(prefs.getBoolean(CompanionPrefs.LOG_UPLOAD_ENABLED, CompanionPrefs.DEFAULT_LOG_UPLOAD_ENABLED))
+    }
+    var uploadUrl by remember { mutableStateOf(prefs.getString(CompanionPrefs.LOG_UPLOAD_URL, "") ?: "") }
+    var uploadToken by remember { mutableStateOf(UploadCredentialStore.read(context, prefs)) }
+    var deviceLabel by remember { mutableStateOf(prefs.getString(CompanionPrefs.LOG_UPLOAD_DEVICE_LABEL, "") ?: "") }
+    val uploadState by CompanionService.uploadState.collectAsState()
+
+    Spacer(Modifier.height(20.dp))
+    Text(
+        text = "Log Upload (maintainer)",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(8.dp))
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Enable log upload",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Switch(
+                    checked = uploadEnabled,
+                    onCheckedChange = { v ->
+                        uploadEnabled = v
+                        prefs.edit().putBoolean(CompanionPrefs.LOG_UPLOAD_ENABLED, v).apply()
+                    },
+                )
+            }
+
+            if (uploadEnabled) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = uploadUrl,
+                    onValueChange = {
+                        uploadUrl = it
+                        prefs.edit().putString(CompanionPrefs.LOG_UPLOAD_URL, it.trim()).apply()
+                    },
+                    label = { Text("Upload URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = uploadToken,
+                    onValueChange = {
+                        if (UploadCredentialStore.write(context, prefs, it)) {
+                            uploadToken = it
+                        }
+                    },
+                    label = { Text("Invitation token") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = deviceLabel,
+                    onValueChange = {
+                        deviceLabel = it
+                        prefs.edit().putString(CompanionPrefs.LOG_UPLOAD_DEVICE_LABEL, it.trim()).apply()
+                    },
+                    label = { Text("Device label (e.g. Pixel 7)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(12.dp))
+
+                val (btnLabel, btnColor) = when (uploadState) {
+                    "uploading" -> "Uploading…" to OalOrange
+                    "success" -> "Uploaded ✓" to OalGreen
+                    "error" -> "Upload failed — retry" to OalRed
+                    else -> "Upload logs now" to MaterialTheme.colorScheme.primary
+                }
+                Button(
+                    onClick = {
+                        val intent = android.content.Intent(context, CompanionService::class.java).apply {
+                            action = CompanionService.ACTION_UPLOAD_LOGS
+                        }
+                        androidx.core.content.ContextCompat.startForegroundService(context, intent)
+                    },
+                    enabled = uploadState != "uploading" && uploadUrl.isNotBlank() && uploadToken.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = btnColor),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(btnLabel) }
+
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Off by default. Sends recent logs (companion + logcat) to your " +
+                        "own server for analysis. The same action is available from the " +
+                        "notification while the service runs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

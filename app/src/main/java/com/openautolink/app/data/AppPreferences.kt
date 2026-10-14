@@ -8,11 +8,11 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import com.openautolink.app.transport.aasdk.GalProtocolPolicy
+import com.openautolink.app.video.SeedIdrPolicy
+import com.openautolink.app.video.SeedIdrThresholds
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -20,22 +20,6 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
  * App preferences backed by DataStore.
  */
 class AppPreferences private constructor(private val dataStore: DataStore<Preferences>) {
-
-    init {
-        // Run one-shot migrations off the main thread. DataStore edits are
-        // serialized internally so this is safe even if other reads/writes
-        // race with it.
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                dataStore.edit { prefs ->
-                    if (prefs[CALL_AUDIO_DISABLE_MIGRATION_V1] != true) {
-                        prefs.remove(CALL_AUDIO_VIA_CAR)
-                        prefs[CALL_AUDIO_DISABLE_MIGRATION_V1] = true
-                    }
-                }
-            } catch (_: Exception) { /* best effort */ }
-        }
-    }
 
     companion object {
         @Volatile
@@ -49,30 +33,32 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
             }
         }
 
+        /** Atomic CarPlay-only record; no Wi-Fi password or authentication material. */
+        val CARPLAY_SETTINGS = stringPreferencesKey("carplay_settings_v1")
+
         val VIDEO_AUTO_NEGOTIATE = booleanPreferencesKey("video_auto_negotiate")
         val VIDEO_CODEC = stringPreferencesKey("video_codec")
+        val VIDEO_SEED_THRESHOLD_H264 = intPreferencesKey("video_seed_threshold_h264")
+        val VIDEO_SEED_THRESHOLD_H265 = intPreferencesKey("video_seed_threshold_h265")
+        val VIDEO_SEED_THRESHOLD_VP9 = intPreferencesKey("video_seed_threshold_vp9")
         val VIDEO_FPS = intPreferencesKey("video_fps")
+        // v2 deliberately starts every existing install on verified GAL 6.0.
+        // Choices made after this migration persist normally under the new key.
+        val GAL_VERSION = stringPreferencesKey("gal_version_v2")
+        /** Retained only to remove the former Boolean toggle on the next write. */
+        val EXPERIMENTAL_GAL6 = booleanPreferencesKey("experimental_gal6")
         val DISPLAY_MODE = stringPreferencesKey("display_mode")
         val MIC_SOURCE = stringPreferencesKey("mic_source")
-        // When true, advertise the AA telephony audio sink so the phone
-        // streams in-call audio (and pulls mic) over Android Auto instead
-        // of relying on Bluetooth HFP. Lets users keep BT call/media
-        // toggles off on the phone but still route calls to the car.
-        val CALL_AUDIO_VIA_CAR = booleanPreferencesKey("call_audio_via_car")
         // Manual override for the head unit's Bluetooth MAC, advertised in
         // the AA ServiceDiscoveryResponse's bluetooth_service.car_address.
         // Some AAOS builds return empty / 02:00:00:00:00:00 / "None" from
         // both Settings.Secure["bluetooth_address"] and BluetoothAdapter
-        // .getAddress(), in which case we drop the BT channel entirely and
-        // the phone won't route call audio over AA. Users can read the real
-        // MAC from AAOS Settings -> About -> Bluetooth address and paste it
-        // here. Empty = auto-detect.
+        // .getAddress(), and a few phones won't enter wireless AA pairing
+        // without a valid car MAC. Users can read the real MAC from
+        // AAOS Settings → About → Bluetooth address and paste it here.
+        // Does NOT affect call audio routing — calls always follow the
+        // phone's BT pairing settings, regardless of what's in the SDR.
         val BT_MAC_OVERRIDE = stringPreferencesKey("bt_mac_override")
-        // One-shot migration flag: when unset, the AppPreferences init coroutine
-        // wipes any previously-stored CALL_AUDIO_VIA_CAR value so 0.1.306/0.1.307
-        // installs (where this defaulted to true and crashed the AA session on
-        // some phones) revert to the safe off-by-default state on next launch.
-        val CALL_AUDIO_DISABLE_MIGRATION_V1 = booleanPreferencesKey("call_audio_disable_migration_v1")
         val SYNC_AA_THEME = booleanPreferencesKey("sync_aa_theme")
         val HIDE_AA_CLOCK = booleanPreferencesKey("hide_aa_clock")
         val HIDE_PHONE_SIGNAL = booleanPreferencesKey("hide_phone_signal")
@@ -82,6 +68,35 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         val VIDEO_SCALING_MODE = stringPreferencesKey("video_scaling_mode")
         val HOTSPOT_SSID = stringPreferencesKey("hotspot_ssid")
         val HOTSPOT_PASSWORD = stringPreferencesKey("hotspot_password")
+
+        /**
+         * BSSID of the access point the phone should join for WPP.
+         *
+         * Auto-config receives the scanned AP BSSID from the companion over
+         * the WPP config side channel. Manual entry remains available.
+         * Gearhead hard-rejects empty, zero and broadcast MACs
+         * (WIFI_INVALID_BSSID) before it will attempt projection.
+         */
+        val WPP_BSSID = stringPreferencesKey("wpp_bssid")
+
+        /**
+         * Network interface whose address is advertised to the phone.
+         *
+         * Defaults to [DEFAULT_WPP_AP_INTERFACE], the bridged SoftAP on AAOS.
+         * Configurable because the name is OEM-specific, and picking the wrong
+         * interface is silent: the phone joins the AP fine and then cannot reach
+         * the head unit.
+         */
+        val WPP_AP_INTERFACE = stringPreferencesKey("wpp_ap_interface")
+
+        /**
+         * Exact frequency (MHz) of the car's hotspot, e.g. 5805. 0 = auto.
+         *
+         * The phone rejects the connection outright when our advertised channel
+         * list does not overlap its own scan, so a precise value here is the
+         * difference between working and NO_COMPATIBLE_WIFI_CHANNEL_FOUND.
+         */
+        val WPP_CHANNEL_MHZ = intPreferencesKey("wpp_channel_mhz")
         val DIRECT_TRANSPORT = stringPreferencesKey("direct_transport")
         val MANUAL_IP_ENABLED = booleanPreferencesKey("manual_ip_enabled")
         val MANUAL_IP_ADDRESS = stringPreferencesKey("manual_ip_address")
@@ -108,11 +123,59 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         // App-side settings
         val DRIVE_SIDE = stringPreferencesKey("drive_side")
         val GPS_FORWARDING = booleanPreferencesKey("gps_forwarding")
+        // Force the phone to always see the car as parked. Off by default, in
+        // which case the real VHAL gear/driving state is forwarded as-is.
+        // Intended for bench/diagnostic use and for head units whose VHAL never
+        // reports a usable gear. See issue #61.
+        val ALWAYS_IN_PARK = booleanPreferencesKey("always_in_park")
         val CLUSTER_NAVIGATION = booleanPreferencesKey("cluster_navigation")
         val OVERLAY_STATS_BUTTON = booleanPreferencesKey("overlay_stats_button")
+        val OVERLAY_PHONE_SWITCH_BUTTON = booleanPreferencesKey("overlay_phone_switch_button")
+        val OVERLAY_RECONNECT_BUTTON = booleanPreferencesKey("overlay_reconnect_button")
         val FILE_LOGGING_ENABLED = booleanPreferencesKey("file_logging_enabled")
         val FILE_LOGGING_AUTOSTART_USB = booleanPreferencesKey("file_logging_autostart_usb")
         val LOGCAT_CAPTURE_ENABLED = booleanPreferencesKey("logcat_capture_enabled")
+        // Maintainer "always log" mode (car app). When enabled, file logging
+        // starts automatically whenever the projection screen comes up, so a
+        // drive is captured without the user remembering to toggle it on. The
+        // car app's logging is already connection-independent (it survives
+        // disconnects/reconnects; it's only torn down in onCleared at app exit),
+        // so this just removes the manual step. Persisted, default off.
+        val LOG_PERSIST_ENABLED = booleanPreferencesKey("log_persist_enabled")
+
+        // Maintainer-only diagnostic log upload. OFF by default. When enabled,
+        // the user supplies their own endpoint URL + bearer token + a device
+        // label; the floating Upload button on the projection screen zips the
+        // recent log files and POSTs them. Never imposed on other users — the
+        // button and the feature are entirely gated behind LOG_UPLOAD_ENABLED.
+        val LOG_UPLOAD_ENABLED = booleanPreferencesKey("log_upload_enabled")
+        // Separate, explicit consent for compact EV-only automatic contributions.
+        // Existing upload credentials and LOG_UPLOAD_ENABLED never migrate into consent.
+        val EV_CONTRIBUTION_CONSENT = booleanPreferencesKey("ev_contribution_consent_v1")
+        val EV_CONTRIBUTION_BINDING = stringPreferencesKey("ev_contribution_binding_v2")
+
+        // Floating "simulate ignition cycle" button. OFF by default, maintainer
+        // tool. Reproduces the shutdown -> Bluetooth loss -> republish ->
+        // reconnect path in the driveway, so that sequence can be exercised in
+        // seconds instead of needing a real ignition cycle per attempt.
+        val SIMULATE_IGNITION_BUTTON = booleanPreferencesKey("simulate_ignition_button")
+
+        // Addresses the companion has answered on, most recent first.
+        //
+        // An optimisation, never a requirement. On the development phone the
+        // address was identical across 29 sessions and four days, including 20h+
+        // parks — but only because that phone is set to use its real MAC for
+        // this network. Android randomises the MAC per network BY DEFAULT, and a
+        // new MAC means a new DHCP lease, so for most users these addresses will
+        // often be stale.
+        //
+        // So: try them first because a hit costs one fast probe against a ~5s
+        // subnet scan, but never depend on them. The scan and the background
+        // retry remain the paths that have to work.
+        val KNOWN_PHONE_IPS = stringPreferencesKey("known_phone_ips")
+        val LOG_UPLOAD_URL = stringPreferencesKey("log_upload_url")
+        val LOG_UPLOAD_TOKEN = stringPreferencesKey("log_upload_token")
+        val LOG_UPLOAD_DEVICE_LABEL = stringPreferencesKey("log_upload_device_label")
 
         // AA safe area (stable) insets — maps render, UI stays inside
         val SAFE_AREA_TOP = intPreferencesKey("safe_area_top")
@@ -126,7 +189,7 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         val VIEWPORT_ASPECT_RATIO_LOCKED = booleanPreferencesKey("viewport_aspect_ratio_locked")
 
         // Key remapping — JSON string: {"androidKeycode": aaKeycode, ...}
-        // e.g. {"131":88,"137":87} means F6→MEDIA_PREVIOUS, F7→MEDIA_NEXT
+        // e.g. {"138":88,"137":87} means F8→MEDIA_PREVIOUS, F7→MEDIA_NEXT
         val KEY_REMAP = stringPreferencesKey("key_remap")
 
         // Per-purpose volume offsets (-100 to +100, applied as gain multiplier)
@@ -193,11 +256,16 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         val EV_LEARNED_RATES_JSON = stringPreferencesKey("ev_learned_rates_json")
 
         const val DEFAULT_VIDEO_AUTO_NEGOTIATE = true
-        const val DEFAULT_VIDEO_CODEC = "h264"
+        // Fresh installs prefer the existing high-resolution GAL 6 path.
+        // Saved codec choices remain authoritative; AVC Auto is limited to 1080p.
+        const val DEFAULT_VIDEO_CODEC = "h265"
+        const val DEFAULT_VIDEO_SEED_THRESHOLD_H264 = SeedIdrThresholds.DEFAULT_H264_BYTES
+        const val DEFAULT_VIDEO_SEED_THRESHOLD_H265 = SeedIdrThresholds.DEFAULT_H265_BYTES
+        const val DEFAULT_VIDEO_SEED_THRESHOLD_VP9 = SeedIdrThresholds.DEFAULT_VP9_BYTES
         const val DEFAULT_VIDEO_FPS = 60
+        const val DEFAULT_GAL_VERSION = "6.0"
         const val DEFAULT_DISPLAY_MODE = "fullscreen_immersive"
         const val DEFAULT_MIC_SOURCE = "car"
-        const val DEFAULT_CALL_AUDIO_VIA_CAR = false
         const val DEFAULT_BT_MAC_OVERRIDE = ""
         const val DEFAULT_SYNC_AA_THEME = true
         const val DEFAULT_HIDE_AA_CLOCK = false
@@ -208,7 +276,27 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         const val DEFAULT_VIDEO_SCALING_MODE = "crop" // "letterbox" or "crop"
         const val DEFAULT_HOTSPOT_SSID = ""
         const val DEFAULT_HOTSPOT_PASSWORD = ""
-        const val DEFAULT_DIRECT_TRANSPORT = "hotspot" // "hotspot" (TCP over shared WiFi), "usb" (AOAv2)
+        const val DIRECT_TRANSPORT_HOTSPOT = "hotspot"
+        const val DIRECT_TRANSPORT_USB = "usb"
+
+        /**
+         * Google WiFi Projection Protocol — the phone connects TO the head unit
+         * after a Bluetooth handshake, rather than the head unit dialling out.
+         *
+         * This is the transport real OEM head units use, and the only one that
+         * still works on Android Auto 17.4, which disabled the broadcast/intent
+         * route every third-party app relied on. Requires the AA Wireless BT
+         * advertiser to be running so the phone learns our {ip, port}.
+         */
+        const val DIRECT_TRANSPORT_WPP = "wpp"
+
+        /**
+         * Bridged SoftAP interface on AAOS head units — the one the phone
+         * associates to. Confirmed constant on a 2024 Blazer EV across restarts,
+         * even though the subnet it serves is reassigned on every boot.
+         */
+        const val DEFAULT_WPP_AP_INTERFACE = "ap_br_swlan0"
+        const val DEFAULT_DIRECT_TRANSPORT = "wpp" // Wireless AA by default; explicit shared Wi-Fi and USB selections are retained.
         const val DEFAULT_MANUAL_IP_ENABLED = false
         const val DEFAULT_MANUAL_IP_ADDRESS = ""
         const val DEFAULT_AA_RESOLUTION = "1080p" // "480p", "720p", "1080p", "1440p", "4k"
@@ -237,11 +325,27 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         const val DEFAULT_AA_DECODER_ADDITIONAL_DEPTH = 1
         const val DEFAULT_DRIVE_SIDE = "left"
         const val DEFAULT_GPS_FORWARDING = true
+        const val DEFAULT_ALWAYS_IN_PARK = false
         const val DEFAULT_CLUSTER_NAVIGATION = true
         const val DEFAULT_OVERLAY_STATS_BUTTON = true
+        const val DEFAULT_OVERLAY_PHONE_SWITCH_BUTTON = true
+        const val DEFAULT_OVERLAY_RECONNECT_BUTTON = false
         const val DEFAULT_FILE_LOGGING_ENABLED = false
         const val DEFAULT_FILE_LOGGING_AUTOSTART_USB = false
-        const val DEFAULT_LOGCAT_CAPTURE_ENABLED = false
+        // On by default. There is no adb on the head unit, so this capture is
+        // the only route to native and framework messages — the ANR evidence in
+        // this project came entirely from it, and none of it appears in the
+        // app's own log. Runs one `logcat --pid=<us>` process and writes
+        // alongside the existing log, so the cost is one file per session.
+        const val DEFAULT_LOGCAT_CAPTURE_ENABLED = true
+        const val DEFAULT_LOG_PERSIST_ENABLED = false
+        const val DEFAULT_LOG_UPLOAD_ENABLED = false
+        const val DEFAULT_EV_CONTRIBUTION_CONSENT = false
+        const val DEFAULT_SIMULATE_IGNITION_BUTTON = false
+        const val DEFAULT_KNOWN_PHONE_IPS = ""
+        const val DEFAULT_LOG_UPLOAD_URL = ""
+        const val DEFAULT_LOG_UPLOAD_TOKEN = ""
+        const val DEFAULT_LOG_UPLOAD_DEVICE_LABEL = "" // empty -> Build.MODEL fallback at runtime
         const val DEFAULT_SAFE_AREA_TOP = 0
         const val DEFAULT_SAFE_AREA_BOTTOM = 0
         const val DEFAULT_SAFE_AREA_LEFT = 0
@@ -292,6 +396,43 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         const val DEFAULT_EV_LEARNED_RATES_JSON = "{}"
     }
 
+    val carPlaySettings: Flow<CarPlaySettings> = dataStore.data.map { CarPlaySettings.decode(it[CARPLAY_SETTINGS]) }
+
+    val carPlayEnabled: Flow<Boolean> = carPlaySettings.map { it.enabled }
+    val carPlayConnectionMode: Flow<String> = carPlaySettings.map { it.connectionMode }
+    val carPlayPhoneAddress: Flow<String> = carPlaySettings.map { it.phoneAddress }
+    val carPlayPeerAddress: Flow<String> = carPlaySettings.map { it.peerAddress }
+    val carPlayInterface: Flow<String> = carPlaySettings.map { it.interfaceName }
+    val carPlaySharedWifiOverride: Flow<Boolean> = carPlaySettings.map { it.sharedWifiOverride }
+    val carPlaySsid: Flow<String> = carPlaySettings.map { it.ssid }
+    val carPlayReceiverAddress: Flow<String> = carPlaySettings.map { it.receiverAddress }
+    val carPlayResolution: Flow<String> = carPlaySettings.map { it.resolution }
+    val carPlayFps: Flow<Int> = carPlaySettings.map { it.fps }
+
+    /** Change opt-in without overwriting a concurrently saved phone/network profile. */
+    suspend fun setCarPlayEnabled(enabled: Boolean) {
+        dataStore.edit {
+            it[CARPLAY_SETTINGS] = CarPlaySettings.encode(CarPlaySettings.decode(it[CARPLAY_SETTINGS]).copy(enabled = enabled))
+        }
+    }
+
+    /** Merge only edited CarPlay fields against the record inside the atomic DataStore edit. */
+    suspend fun updateCarPlaySettings(
+        transform: (CarPlaySettings) -> CarPlaySettings,
+        beforeWrite: (CarPlaySettings) -> Unit = {},
+    ) {
+        dataStore.edit { prefs ->
+            val next = transform(CarPlaySettings.decode(prefs[CARPLAY_SETTINGS]))
+            val record = CarPlaySettings.encode(next)
+            beforeWrite(next) // Validate and save an optional encrypted secret before publishing.
+            prefs[CARPLAY_SETTINGS] = record
+        }
+    }
+
+    suspend fun setCarPlaySettings(settings: CarPlaySettings) {
+        dataStore.edit { it[CARPLAY_SETTINGS] = CarPlaySettings.encode(settings) }
+    }
+
     val videoAutoNegotiate: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[VIDEO_AUTO_NEGOTIATE] ?: DEFAULT_VIDEO_AUTO_NEGOTIATE
     }
@@ -300,8 +441,26 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         prefs[VIDEO_CODEC] ?: DEFAULT_VIDEO_CODEC
     }
 
+    val seedIdrThresholds: Flow<SeedIdrThresholds> = dataStore.data.map { prefs ->
+        SeedIdrThresholds(
+            h264Bytes = SeedIdrPolicy.sanitizeThreshold(
+                prefs[VIDEO_SEED_THRESHOLD_H264] ?: DEFAULT_VIDEO_SEED_THRESHOLD_H264,
+            ),
+            h265Bytes = SeedIdrPolicy.sanitizeThreshold(
+                prefs[VIDEO_SEED_THRESHOLD_H265] ?: DEFAULT_VIDEO_SEED_THRESHOLD_H265,
+            ),
+            vp9Bytes = SeedIdrPolicy.sanitizeThreshold(
+                prefs[VIDEO_SEED_THRESHOLD_VP9] ?: DEFAULT_VIDEO_SEED_THRESHOLD_VP9,
+            ),
+        )
+    }
+
     val videoFps: Flow<Int> = dataStore.data.map { prefs ->
         prefs[VIDEO_FPS] ?: DEFAULT_VIDEO_FPS
+    }
+
+    val galVersion: Flow<String> = dataStore.data.map { prefs ->
+        GalProtocolPolicy.resolvePersistedVersion(prefs[GAL_VERSION])
     }
 
     val displayMode: Flow<String> = dataStore.data.map { prefs ->
@@ -310,10 +469,6 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
 
     val micSource: Flow<String> = dataStore.data.map { prefs ->
         prefs[MIC_SOURCE] ?: DEFAULT_MIC_SOURCE
-    }
-
-    val callAudioViaCar: Flow<Boolean> = dataStore.data.map { prefs ->
-        prefs[CALL_AUDIO_VIA_CAR] ?: DEFAULT_CALL_AUDIO_VIA_CAR
     }
 
     val btMacOverride: Flow<String> = dataStore.data.map { prefs ->
@@ -356,11 +511,28 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         prefs[HOTSPOT_PASSWORD] ?: DEFAULT_HOTSPOT_PASSWORD
     }
 
+    /** AP BSSID advertised to the phone during the WPP handshake. */
+    val wppBssid: Flow<String> = dataStore.data.map { prefs ->
+        prefs[WPP_BSSID] ?: ""
+    }
+
+    /** Exact AP frequency in MHz advertised to the phone; 0 = use the default set. */
+    val wppChannelMhz: Flow<Int> = dataStore.data.map { prefs ->
+        prefs[WPP_CHANNEL_MHZ] ?: 0
+    }
+
+    /** Interface whose IPv4 is advertised to the phone. */
+    val wppApInterface: Flow<String> = dataStore.data.map { prefs ->
+        prefs[WPP_AP_INTERFACE]
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_WPP_AP_INTERFACE
+    }
+
     val directTransport: Flow<String> = dataStore.data.map { prefs ->
-        // Migrate any saved "nearby" preference to "hotspot" — Nearby Connections
-        // is no longer used; the companion app speaks TCP over the shared WiFi.
+        // Retain USB; migrate retired AA Wi-Fi/Nearby choices to modern wireless WPP.
         val raw = prefs[DIRECT_TRANSPORT] ?: DEFAULT_DIRECT_TRANSPORT
-        if (raw == "nearby") "hotspot" else raw
+        if (raw == DIRECT_TRANSPORT_USB) DIRECT_TRANSPORT_USB else DIRECT_TRANSPORT_WPP
     }
 
     val manualIpEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -419,12 +591,24 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         prefs[GPS_FORWARDING] ?: DEFAULT_GPS_FORWARDING
     }
 
+    val alwaysInPark: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[ALWAYS_IN_PARK] ?: DEFAULT_ALWAYS_IN_PARK
+    }
+
     val clusterNavigation: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[CLUSTER_NAVIGATION] ?: DEFAULT_CLUSTER_NAVIGATION
     }
 
     val overlayStatsButton: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[OVERLAY_STATS_BUTTON] ?: DEFAULT_OVERLAY_STATS_BUTTON
+    }
+
+    val overlayPhoneSwitchButton: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[OVERLAY_PHONE_SWITCH_BUTTON] ?: DEFAULT_OVERLAY_PHONE_SWITCH_BUTTON
+    }
+
+    val overlayReconnectButton: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[OVERLAY_RECONNECT_BUTTON] ?: DEFAULT_OVERLAY_RECONNECT_BUTTON
     }
 
     val fileLoggingEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -437,6 +621,42 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
 
     val logcatCaptureEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[LOGCAT_CAPTURE_ENABLED] ?: DEFAULT_LOGCAT_CAPTURE_ENABLED
+    }
+
+    val logPersistEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[LOG_PERSIST_ENABLED] ?: DEFAULT_LOG_PERSIST_ENABLED
+    }
+
+    val logUploadEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[LOG_UPLOAD_ENABLED] ?: DEFAULT_LOG_UPLOAD_ENABLED
+    }
+
+    val evContributionConsent: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[EV_CONTRIBUTION_CONSENT] ?: DEFAULT_EV_CONTRIBUTION_CONSENT
+    }
+
+    val evContributionBinding: Flow<String> = dataStore.data.map { prefs ->
+        prefs[EV_CONTRIBUTION_BINDING] ?: ""
+    }
+
+    val simulateIgnitionButton: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[SIMULATE_IGNITION_BUTTON] ?: DEFAULT_SIMULATE_IGNITION_BUTTON
+    }
+
+    val knownPhoneIps: Flow<String> = dataStore.data.map { prefs ->
+        prefs[KNOWN_PHONE_IPS] ?: DEFAULT_KNOWN_PHONE_IPS
+    }
+
+    val logUploadUrl: Flow<String> = dataStore.data.map { prefs ->
+        prefs[LOG_UPLOAD_URL] ?: DEFAULT_LOG_UPLOAD_URL
+    }
+
+    val logUploadToken: Flow<String> = dataStore.data.map { prefs ->
+        prefs[LOG_UPLOAD_TOKEN] ?: DEFAULT_LOG_UPLOAD_TOKEN
+    }
+
+    val logUploadDeviceLabel: Flow<String> = dataStore.data.map { prefs ->
+        prefs[LOG_UPLOAD_DEVICE_LABEL] ?: DEFAULT_LOG_UPLOAD_DEVICE_LABEL
     }
 
     val safeAreaTop: Flow<Int> = dataStore.data.map { prefs ->
@@ -471,12 +691,42 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         dataStore.edit { it[HOTSPOT_SSID] = ssid }
     }
 
+    /** Store a received network identity as one snapshot; SSIDs are not trimmed. */
+    suspend fun setWppConfig(
+        ssid: String,
+        bssid: String,
+        applyIfCurrent: (() -> Unit) -> Boolean,
+    ): Boolean {
+        var applied = false
+        dataStore.edit { prefs ->
+            applied = applyIfCurrent {
+                prefs[HOTSPOT_SSID] = ssid
+                prefs[WPP_BSSID] = bssid.trim()
+            }
+        }
+        return applied
+    }
+
+    suspend fun setWppBssid(bssid: String) {
+        dataStore.edit { it[WPP_BSSID] = bssid.trim() }
+    }
+
+    suspend fun setWppChannelMhz(mhz: Int) {
+        dataStore.edit { it[WPP_CHANNEL_MHZ] = mhz }
+    }
+
+    suspend fun setWppApInterface(name: String) {
+        dataStore.edit {
+            it[WPP_AP_INTERFACE] = name.trim().ifEmpty { DEFAULT_WPP_AP_INTERFACE }
+        }
+    }
+
     suspend fun setHotspotPassword(password: String) {
         dataStore.edit { it[HOTSPOT_PASSWORD] = password }
     }
 
     suspend fun setDirectTransport(transport: String) {
-        dataStore.edit { it[DIRECT_TRANSPORT] = transport }
+        dataStore.edit { it[DIRECT_TRANSPORT] = if (transport == DIRECT_TRANSPORT_USB) DIRECT_TRANSPORT_USB else DIRECT_TRANSPORT_WPP }
     }
 
     suspend fun setManualIpEnabled(enabled: Boolean) {
@@ -531,12 +781,65 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         dataStore.edit { it[VIDEO_AUTO_NEGOTIATE] = enabled }
     }
 
+    suspend fun setLogUploadEnabled(value: Boolean) {
+        dataStore.edit { it[LOG_UPLOAD_ENABLED] = value }
+    }
+
+    suspend fun setEvContributionConsent(value: Boolean, binding: String? = null) {
+        dataStore.edit {
+            it[EV_CONTRIBUTION_CONSENT] = value
+            if (value && !binding.isNullOrBlank()) it[EV_CONTRIBUTION_BINDING] = binding
+            if (!value) it.remove(EV_CONTRIBUTION_BINDING)
+        }
+    }
+
+    suspend fun setSimulateIgnitionButton(value: Boolean) {
+        dataStore.edit { it[SIMULATE_IGNITION_BUTTON] = value }
+    }
+
+    suspend fun setKnownPhoneIps(value: String) {
+        dataStore.edit { it[KNOWN_PHONE_IPS] = value }
+    }
+
+    suspend fun setLogUploadUrl(value: String) {
+        dataStore.edit { it[LOG_UPLOAD_URL] = value.trim() }
+    }
+
+    suspend fun setLogUploadToken(value: String) {
+        dataStore.edit { it[LOG_UPLOAD_TOKEN] = value.trim() }
+    }
+
+    suspend fun setLogUploadDeviceLabel(value: String) {
+        dataStore.edit { it[LOG_UPLOAD_DEVICE_LABEL] = value.trim() }
+    }
+
     suspend fun setVideoCodec(codec: String) {
         dataStore.edit { it[VIDEO_CODEC] = codec }
     }
 
+    suspend fun setVideoSeedThresholdH264(bytes: Int) {
+        dataStore.edit { it[VIDEO_SEED_THRESHOLD_H264] = SeedIdrPolicy.sanitizeThreshold(bytes) }
+    }
+
+    suspend fun setVideoSeedThresholdH265(bytes: Int) {
+        dataStore.edit { it[VIDEO_SEED_THRESHOLD_H265] = SeedIdrPolicy.sanitizeThreshold(bytes) }
+    }
+
+    suspend fun setVideoSeedThresholdVp9(bytes: Int) {
+        dataStore.edit { it[VIDEO_SEED_THRESHOLD_VP9] = SeedIdrPolicy.sanitizeThreshold(bytes) }
+    }
+
     suspend fun setVideoFps(fps: Int) {
         dataStore.edit { it[VIDEO_FPS] = fps }
+    }
+
+    suspend fun setGalVersion(version: String) {
+        val safeVersion = version.takeIf { it in GalProtocolPolicy.supportedVersions }
+            ?: DEFAULT_GAL_VERSION
+        dataStore.edit {
+            it[GAL_VERSION] = safeVersion
+            it.remove(EXPERIMENTAL_GAL6)
+        }
     }
 
     suspend fun setDisplayMode(mode: String) {
@@ -545,10 +848,6 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
 
     suspend fun setMicSource(source: String) {
         dataStore.edit { it[MIC_SOURCE] = source }
-    }
-
-    suspend fun setCallAudioViaCar(enabled: Boolean) {
-        dataStore.edit { it[CALL_AUDIO_VIA_CAR] = enabled }
     }
 
     /** Normalise a user-entered MAC: strip whitespace, uppercase, accept blank to clear. */
@@ -593,12 +892,24 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
         dataStore.edit { it[GPS_FORWARDING] = enabled }
     }
 
+    suspend fun setAlwaysInPark(enabled: Boolean) {
+        dataStore.edit { it[ALWAYS_IN_PARK] = enabled }
+    }
+
     suspend fun setClusterNavigation(enabled: Boolean) {
         dataStore.edit { it[CLUSTER_NAVIGATION] = enabled }
     }
 
     suspend fun setOverlayStatsButton(visible: Boolean) {
         dataStore.edit { it[OVERLAY_STATS_BUTTON] = visible }
+    }
+
+    suspend fun setOverlayPhoneSwitchButton(visible: Boolean) {
+        dataStore.edit { it[OVERLAY_PHONE_SWITCH_BUTTON] = visible }
+    }
+
+    suspend fun setOverlayReconnectButton(visible: Boolean) {
+        dataStore.edit { it[OVERLAY_RECONNECT_BUTTON] = visible }
     }
 
     suspend fun setFileLoggingEnabled(enabled: Boolean) {
@@ -611,6 +922,10 @@ class AppPreferences private constructor(private val dataStore: DataStore<Prefer
 
     suspend fun setLogcatCaptureEnabled(enabled: Boolean) {
         dataStore.edit { it[LOGCAT_CAPTURE_ENABLED] = enabled }
+    }
+
+    suspend fun setLogPersistEnabled(enabled: Boolean) {
+        dataStore.edit { it[LOG_PERSIST_ENABLED] = enabled }
     }
 
     suspend fun setSafeAreaTop(value: Int) {

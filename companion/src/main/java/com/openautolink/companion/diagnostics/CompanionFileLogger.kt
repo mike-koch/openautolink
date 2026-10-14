@@ -152,21 +152,58 @@ class CompanionFileLogger(private val context: Context) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         logcatScope = scope
 
+        // Maintainer verbose-capture toggle: when ON, capture ALL logcat
+        // (every tag, every process) so Google's AA app (gearhead) teardown
+        // reason is recorded — needed to diagnose why it drops mid-session.
+        // When OFF (default), filter to OAL/WiFi tags for a compact log.
+        val verbose = try {
+            context.getSharedPreferences(
+                com.openautolink.companion.CompanionPrefs.NAME, Context.MODE_PRIVATE
+            ).getBoolean(
+                com.openautolink.companion.CompanionPrefs.LOG_VERBOSE_CAPTURE,
+                com.openautolink.companion.CompanionPrefs.DEFAULT_LOG_VERBOSE_CAPTURE
+            )
+        } catch (_: Exception) { false }
+
+        val logcatCmd = if (verbose) {
+            // Unfiltered: all tags at debug+ across the whole device. Larger,
+            // but the only way to see gearhead's own logs.
+            arrayOf("logcat", "-v", "threadtime", "*:D")
+        } else {
+            arrayOf(
+                "logcat", "-v", "threadtime",
+                // Filter to our tags + system WiFi/connectivity
+                "OAL_Service:V", "OAL_TcpAdv:V",
+                "OAL_Proxy:V", "OAL_BtAutoStart:V", "OAL_WifiJob:V",
+                "OAL_WifiRx:V", "OAL_Trigger:V", "OAL_FileLog:V",
+                "WifiStateMachine:I", "ConnectivityService:I",
+                "NetworkAgent:I", "WifiManager:I",
+                "*:S" // silence everything else
+            )
+        }
+
         scope.launch {
             try {
                 // Clear logcat buffer first, then stream new lines
                 Runtime.getRuntime().exec(arrayOf("logcat", "-c")).waitFor()
+                // State whether READ_LOGS actually took, rather than leaving it
+                // to be inferred from what is missing. Without the grant this
+                // capture silently records only our own process, which reads
+                // exactly like "the other app logged nothing".
+                val hasReadLogs = context.checkSelfPermission(
+                    android.Manifest.permission.READ_LOGS
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                Log.i(TAG, "Logcat capture starting (verbose=$verbose, " +
+                        "READ_LOGS=${if (hasReadLogs) "granted — other apps' logs " +
+                        "included" else "NOT granted — this app's process only"})")
+                if (verbose && !hasReadLogs) {
+                    Log.w(TAG, "Verbose capture is on but READ_LOGS is not granted, " +
+                            "so Android Auto's own logs will NOT appear. Run: adb shell " +
+                            "pm grant com.openautolink.companion android.permission.READ_LOGS " +
+                            "then reboot.")
+                }
 
-                val process = Runtime.getRuntime().exec(arrayOf(
-                    "logcat", "-v", "threadtime",
-                    // Filter to our tags + system WiFi/connectivity
-                    "OAL_Service:V", "OAL_TcpAdv:V",
-                    "OAL_Proxy:V", "OAL_BtAutoStart:V", "OAL_WifiJob:V",
-                    "OAL_WifiRx:V", "OAL_Trigger:V", "OAL_FileLog:V",
-                    "WifiStateMachine:I", "ConnectivityService:I",
-                    "NetworkAgent:I", "WifiManager:I",
-                    "*:S" // silence everything else
-                ))
+                val process = Runtime.getRuntime().exec(logcatCmd)
                 logcatProcess = process
 
                 val lcWriter = BufferedWriter(

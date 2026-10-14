@@ -10,6 +10,8 @@ import android.view.WindowManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.openautolink.app.data.AppPreferences
+import com.openautolink.app.navigation.VehicleEnergyForecast
+import com.openautolink.app.navigation.VehicleEnergyForecastPolicy
 import com.openautolink.app.session.SessionManager
 import com.openautolink.app.session.SessionState
 import com.openautolink.app.transport.ControlMessage
@@ -97,6 +99,10 @@ data class CarInfo(
     val evChargeRateW: Float? = null,
     val evBatteryLevelWh: Float? = null,
     val evBatteryCapacityWh: Float? = null,
+    val mapsArrivalBatteryPct: Int? = null,
+    val mapsForecastQuality: Int? = null,
+    val mapsNextChargePowerW: Int? = null,
+    val mapsChargingTimeSec: Int? = null,
     // Extended EV properties
     val evChargeState: Int? = null,
     val evChargeTimeRemainingSec: Int? = null,
@@ -107,6 +113,12 @@ data class CarInfo(
     val evRegenBrakingLevel: Int? = null,
     val evStoppingMode: Int? = null,
     val distanceDisplayUnits: Int? = null,
+    // Round-6 additions
+    val tirePressuresKpa: List<Float>? = null,
+    val absActive: Boolean? = null,
+    val tractionControlActive: Boolean? = null,
+    val evMotorPowerW: Float? = null,
+    val evMotorTorqueNm: Float? = null,
     // Property access status — key = field name, value = "subscribed"|"not_exposed"|etc
     val propertyStatus: Map<String, String> = emptyMap(),
 )
@@ -123,6 +135,13 @@ data class DebugProbeState(
     val usbDevices: List<com.openautolink.app.diagnostics.DeviceDebugProbe.UsbDeviceInfo> = emptyList(),
     val sysfsDevices: List<Map<String, String>> = emptyList(),
     val usbScanDone: Boolean = false,
+    // GM AAOS recon probes — see recon_dump/gm-aaos-recon.md §10 (local-only; gitignored)
+    val gmRecon: com.openautolink.app.diagnostics.GmReconProbe.Result? = null,
+    val gmReconRunning: Boolean = false,
+    val gmAdbEnableResult: String? = null,
+    // Car-property enumeration: what VHAL properties are visible to our UID
+    val carPropEnum: com.openautolink.app.diagnostics.CarPropertyEnumerator.Result? = null,
+    val carPropEnumRunning: Boolean = false,
 )
 
 data class DiagnosticsUiState(
@@ -204,9 +223,6 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
     private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val sessionManager = SessionManager.getInstance(viewModelScope, application, audioManager)
 
-    // Standalone vehicle data forwarder for diagnostics display — independent of session
-    private var diagnosticVehicleForwarder: com.openautolink.app.input.VehicleDataForwarder? = null
-
     private val _system = MutableStateFlow(gatherSystemInfo(application))
     private val _network = MutableStateFlow(DiagnosticsUiState().network)
     private val _streaming = MutableStateFlow(DiagnosticsUiState().streaming)
@@ -263,6 +279,24 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
         DiagnosticsUiState(system = _system.value)
     )
 
+    private fun withMapsForecast(
+        car: CarInfo,
+        forecast: VehicleEnergyForecast?,
+    ): CarInfo {
+        val capacityWh = car.evBatteryCapacityWh?.toInt() ?: 0
+        return car.copy(
+            mapsArrivalBatteryPct = VehicleEnergyForecastPolicy.arrivalPercent(
+                forecast,
+                capacityWh,
+            ),
+            mapsForecastQuality = forecast?.forecastQuality,
+            mapsNextChargePowerW = forecast?.nextChargingStop?.maximumRatedPowerWatts
+                ?.takeIf { it >= 0 },
+            mapsChargingTimeSec = forecast?.nextChargingStop?.estimatedChargingTimeSeconds
+                ?.takeIf { it >= 0 },
+        )
+    }
+
     init {
         // Start local log capture while diagnostics is open
         com.openautolink.app.diagnostics.DiagnosticLog.startLocalCapture()
@@ -290,19 +324,12 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        // Observe vehicle data for car tab — standalone instance, no session required
-        // (matches app_v1 pattern where VehiclePropertyMonitor was independent)
-        val forwarder = com.openautolink.app.input.VehicleDataForwarderImpl(
-            application,
-            sendMessage = { /* no-op sender — diagnostics only, no bridge forwarding */ }
-        )
-        diagnosticVehicleForwarder = forwarder
-        forwarder.start()
-
+        // Observe the single process-owned VHAL runtime; diagnostics never creates
+        // another Car subscription or forwarder.
         viewModelScope.launch {
-            forwarder.latestVehicleData.collect { vd ->
-                _car.value = CarInfo(
-                    isActive = forwarder.isActive,
+            com.openautolink.app.input.ProcessVehicleDataRuntime.latestVehicleData()?.collect { vd ->
+                _car.value = withMapsForecast(CarInfo(
+                    isActive = com.openautolink.app.input.ProcessVehicleDataRuntime.isActive(),
                     speedKmh = vd.speedKmh,
                     gear = vd.gear,
                     parkingBrake = vd.parkingBrake,
@@ -333,8 +360,19 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
                     evRegenBrakingLevel = vd.evRegenBrakingLevel,
                     evStoppingMode = vd.evStoppingMode,
                     distanceDisplayUnits = vd.distanceDisplayUnits,
-                    propertyStatus = forwarder.propertyStatus,
-                )
+                    tirePressuresKpa = vd.tirePressuresKpa,
+                    absActive = vd.absActive,
+                    tractionControlActive = vd.tractionControlActive,
+                    evMotorPowerW = vd.evMotorPowerW,
+                    evMotorTorqueNm = vd.evMotorTorqueNm,
+                    propertyStatus = com.openautolink.app.input.ProcessVehicleDataRuntime.propertyStatus(),
+                ), sessionManager.vehicleEnergyForecast.value)
+            }
+        }
+
+        viewModelScope.launch {
+            sessionManager.vehicleEnergyForecast.collect { forecast ->
+                _car.value = withMapsForecast(_car.value, forecast)
             }
         }
 
@@ -687,6 +725,57 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    // ── GM AAOS Recon Probes ────────────────────────────────────────
+    // Pen-test the four enable paths documented in recon_dump/gm-aaos-recon.md §10 (local-only; gitignored).
+
+    fun runGmReconProbes() {
+        if (_debugProbe.value.gmReconRunning) return
+        _debugProbe.value = _debugProbe.value.copy(gmReconRunning = true)
+        viewModelScope.launch {
+            val result = com.openautolink.app.diagnostics.GmReconProbe.run(getApplication())
+            _debugProbe.value = _debugProbe.value.copy(
+                gmRecon = result,
+                gmReconRunning = false,
+            )
+        }
+    }
+
+    fun callRdmsAdbEnable(enable: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val (ok, detail) = com.openautolink.app.diagnostics.GmReconProbe.callRdmsAdbEnable(enable)
+            val label = if (ok) "✓" else "✗"
+            _debugProbe.value = _debugProbe.value.copy(
+                gmAdbEnableResult = "$label RDMSADBEnable(${if (enable) "true" else "false"}) — $detail",
+            )
+        }
+    }
+
+    fun clearGmAdbEnableResult() {
+        _debugProbe.value = _debugProbe.value.copy(gmAdbEnableResult = null)
+    }
+
+    fun execAdboverBcs(arg: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val (ok, detail) = com.openautolink.app.diagnostics.GmReconProbe.execAdboverBcs(arg)
+            val label = if (ok) "✓" else "✗"
+            _debugProbe.value = _debugProbe.value.copy(
+                gmAdbEnableResult = "$label /system/bin/ADBoverBCS.sh $arg — $detail",
+            )
+        }
+    }
+
+    fun enumerateCarProperties() {
+        if (_debugProbe.value.carPropEnumRunning) return
+        _debugProbe.value = _debugProbe.value.copy(carPropEnumRunning = true)
+        viewModelScope.launch {
+            val result = com.openautolink.app.diagnostics.CarPropertyEnumerator.enumerate(getApplication())
+            _debugProbe.value = _debugProbe.value.copy(
+                carPropEnum = result,
+                carPropEnumRunning = false,
+            )
+        }
+    }
+
     // ── Local-Only Hotspot Probe ────────────────────────────────────
     // Tests whether AAOS allows a normal app to start a SoftAP. If this works
     // and the SSID is stable across sessions, the "phones-as-clients-of-car-AP"
@@ -1011,8 +1100,6 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
         stopLocalHotspot()
         stopP2pProbe()
         stopPhoneDiscovery()
-        diagnosticVehicleForwarder?.stop()
-        diagnosticVehicleForwarder = null
         com.openautolink.app.diagnostics.DiagnosticLog.stopLocalCapture()
     }
 

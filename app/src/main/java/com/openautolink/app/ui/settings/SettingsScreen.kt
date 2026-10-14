@@ -36,6 +36,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -43,7 +44,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -73,8 +73,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 
 import com.openautolink.app.session.SessionState
 import com.openautolink.app.data.AppPreferences
+import com.openautolink.app.transport.aasdk.GalProtocolPolicy
 import com.openautolink.app.ui.components.LocalEchoTextField
 import androidx.compose.material3.FilterChip
+
+// Standard MAC form aa:bb:cc:dd:ee:ff. gearhead rejects anything else
+// (WIFI_INVALID_BSSID) before it will attempt projection.
+private val BSSID_PATTERN = Regex("^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 
 private enum class SettingsTab(
     val title: String,
@@ -116,8 +121,13 @@ fun SettingsScreen(
     onBack: () -> Unit = {},
     onNavigateToDiagnostics: () -> Unit = {},
     onNavigateToSafeAreaEditor: () -> Unit = {},
+    onNavigateToCarPlaySafeAreaEditor: () -> Unit = {},
+    activeProtocolStatus: String? = null,
 ) {
     val uiState by viewModel.settingsState.collectAsStateWithLifecycle()
+    val carPlaySaving by viewModel.carPlaySettingsSaving.collectAsStateWithLifecycle()
+    val carPlayLoaded by viewModel.carPlaySettingsLoaded.collectAsStateWithLifecycle()
+    val applyError by viewModel.carPlayApplyError.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableStateOf(SettingsTab.CONNECTION) }
 
     Surface(
@@ -138,6 +148,7 @@ fun SettingsScreen(
                 Box(modifier = Modifier.padding(vertical = 16.dp, horizontal = 12.dp)) {
                     FilledTonalIconButton(
                         onClick = onBack,
+                        enabled = !carPlaySaving,
                         modifier = Modifier.size(56.dp),
                     ) {
                         Icon(
@@ -184,10 +195,23 @@ fun SettingsScreen(
                 // Connection status bar + Save & Connect button — always visible
                 ConnectionStatusBar(
                     sessionState = sessionState,
+                    activeProtocolStatus = activeProtocolStatus,
                     onSaveAndConnect = onSaveAndConnect,
+                    saving = carPlaySaving,
+                    ready = carPlayLoaded,
                 )
+                if (applyError.isNotEmpty()) {
+                    Text(applyError, color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.testTag("settingsApplyError"))
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
+
+                if (selectedTab == SettingsTab.CONNECTION) {
+                    SupportOpenAutoLink()
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
 
                 // Tab content
                 Box(modifier = Modifier.weight(1f)) {
@@ -196,6 +220,7 @@ fun SettingsScreen(
                         SettingsTab.DISPLAY -> DisplayTab(
                             viewModel, uiState,
                             onNavigateToSafeAreaEditor,
+                            onNavigateToCarPlaySafeAreaEditor,
                         )
                         SettingsTab.VIDEO -> VideoTab(viewModel, uiState)
                         SettingsTab.AUDIO -> AudioTab(viewModel, uiState)
@@ -214,16 +239,19 @@ fun SettingsScreen(
 @Composable
 private fun ConnectionStatusBar(
     sessionState: SessionState,
+    activeProtocolStatus: String?,
     onSaveAndConnect: () -> Unit,
+    saving: Boolean,
+    ready: Boolean,
 ) {
-    val statusColor = when (sessionState) {
+    val statusColor = if (activeProtocolStatus != null) MaterialTheme.colorScheme.primary else when (sessionState) {
         SessionState.STREAMING -> Color(0xFF4CAF50) // Green
         SessionState.CONNECTED -> Color(0xFFFF9800) // Orange
         SessionState.CONNECTING -> Color(0xFFFFC107) // Amber
         SessionState.IDLE -> Color(0xFF9E9E9E) // Grey
         SessionState.ERROR -> Color(0xFFF44336) // Red
     }
-    val statusText = when (sessionState) {
+    val statusText = activeProtocolStatus ?: when (sessionState) {
         SessionState.STREAMING -> "Streaming"
         SessionState.CONNECTED -> "Connected"
         SessionState.CONNECTING -> "Connecting..."
@@ -241,6 +269,7 @@ private fun ConnectionStatusBar(
         // Save & Connect button — left-aligned, first element
         Button(
             onClick = onSaveAndConnect,
+            enabled = ready && !saving,
             modifier = Modifier.testTag("saveAndConnectButton"),
         ) {
             Icon(
@@ -249,7 +278,7 @@ private fun ConnectionStatusBar(
                 modifier = Modifier.size(18.dp),
             )
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Save & Reconnect")
+            Text(if (saving) "Saving…" else "Save & Reconnect")
         }
 
         // Status indicator dot + text
@@ -282,21 +311,22 @@ private fun ConnectionTab(viewModel: SettingsViewModel, uiState: SettingsUiState
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
     ) {
-        // --- Connection Mode (phone-hotspot vs car-hotspot) ---
-        val connectionMode by viewModel.connectionMode.collectAsStateWithLifecycle()
-        val knownPhones by viewModel.knownPhones.collectAsStateWithLifecycle()
-        val defaultPhoneId by viewModel.defaultPhoneId.collectAsStateWithLifecycle()
-
-        // --- Transport (WiFi vs USB) ---
-        SectionHeader("Transport")
+        SectionHeader("Normal connections")
+        Text("Android Auto and CarPlay keep separate normal connections. A USB phone can temporarily take over after you confirm; saved modes stay unchanged.",
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        CarPlaySettingsSection(viewModel)
+        SectionHeader("Android Auto")
+        Text("Android Auto connection", style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(horizontal = 16.dp))
         Spacer(modifier = Modifier.height(8.dp))
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             listOf(
-                "hotspot" to "Wi-Fi",
-                "usb" to "USB",
+                AppPreferences.DIRECT_TRANSPORT_USB to "USB",
+                AppPreferences.DIRECT_TRANSPORT_WPP to "Wireless",
             ).forEach { (mode, label) ->
                 FilterChip(
                     selected = uiState.directTransport == mode,
@@ -305,282 +335,218 @@ private fun ConnectionTab(viewModel: SettingsViewModel, uiState: SettingsUiState
                 )
             }
         }
-        Text(
+        SettingsHelp(
             text = when (uiState.directTransport) {
-                "usb" -> "Phone connects to the car over a USB cable using AOA v2. The Wi-Fi connection mode below is ignored. A device picker is shown on the projection screen so the OS only prompts for the phone you select."
-                else -> "Phone and car talk over the shared Wi-Fi network configured below."
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        SectionHeader("Connection Mode")
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            listOf(
-                AppPreferences.CONNECTION_MODE_CAR_HOTSPOT to "Car Hotspot",
-                AppPreferences.CONNECTION_MODE_PHONE_HOTSPOT to "Phone Hotspot",
-            ).forEach { (mode, label) ->
-                FilterChip(
-                    selected = connectionMode == mode,
-                    onClick = { viewModel.updateConnectionMode(mode) },
-                    label = { Text(label) },
-                )
-            }
-        }
-        Text(
-            text = when (connectionMode) {
-                AppPreferences.CONNECTION_MODE_PHONE_HOTSPOT ->
-                    "Phone is the WiFi access point; the car connects to it. Optimized for one phone."
-                AppPreferences.CONNECTION_MODE_CAR_HOTSPOT ->
-                    "Car's hotspot is the WiFi network; phones connect to it. Multiple phones can be online at once and the floating switcher button picks the active one."
-                else -> ""
+                AppPreferences.DIRECT_TRANSPORT_USB -> "Android Auto normally connects by USB. Allow USB access when prompted. This choice does not change CarPlay's normal connection."
+                else -> "Android Auto normally connects wirelessly using the companion app and the car Wi-Fi. Pair your Android phone in the car Bluetooth settings. This choice does not change CarPlay's normal connection."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
 
-        // Known phones list — only relevant in Car Hotspot mode.
-        if (connectionMode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
-            val alwaysAsk by viewModel.alwaysAskPhone.collectAsStateWithLifecycle()
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Always ask which phone to use", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "When on, the chooser appears on every connect even if a default phone is set. Useful for shared cars.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                androidx.compose.material3.Switch(
-                    checked = alwaysAsk,
-                    onCheckedChange = { viewModel.setAlwaysAskPhone(it) },
-                )
-            }
-
-            // Network interface selector — auto by default, manual override
-            // for users on hardware where auto-detection picks the wrong NIC.
-            val autoIface by viewModel.carHotspotAutoInterface.collectAsStateWithLifecycle()
-            val manualIfaceName by viewModel.carHotspotInterfaceName.collectAsStateWithLifecycle()
+        if (uiState.directTransport == AppPreferences.DIRECT_TRANSPORT_WPP) {
+            val wppConfigBtStatus by viewModel.wppConfigBtStatus.collectAsStateWithLifecycle()
+            val appliedWppConfig by viewModel.wppConfigBtAppliedConfig.collectAsStateWithLifecycle()
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-detect network interface", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "When on, the car app picks the right network interface automatically (works for most GM head units). Turn off to choose one yourself.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                androidx.compose.material3.Switch(
-                    checked = autoIface,
-                    onCheckedChange = { viewModel.setCarHotspotAutoInterface(it) },
-                )
-            }
-
-            if (!autoIface) {
-                // Snapshot the live interface list when the dropdown opens so
-                // we don't enumerate every recomposition. Pulled from the
-                // singleton PhoneDiscovery via the ViewModel.
-                var ifaceMenuOpen by remember { mutableStateOf(false) }
-                var interfaces by remember { mutableStateOf(viewModel.listCarHotspotInterfaces()) }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Network interface", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            if (manualIfaceName.isBlank()) "(none selected)" else manualIfaceName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Box {
-                        FilledTonalButton(
-                            onClick = {
-                                interfaces = viewModel.listCarHotspotInterfaces()
-                                ifaceMenuOpen = true
-                            },
-                        ) {
-                            Text("Choose")
-                        }
-                        androidx.compose.material3.DropdownMenu(
-                            expanded = ifaceMenuOpen,
-                            onDismissRequest = { ifaceMenuOpen = false },
-                        ) {
-                            if (interfaces.isEmpty()) {
-                                androidx.compose.material3.DropdownMenuItem(
-                                    text = { Text("No real interfaces found") },
-                                    onClick = { ifaceMenuOpen = false },
-                                    enabled = false,
-                                )
-                            } else {
-                                interfaces.forEach { (name, ip) ->
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = { Text("$name  ($ip)") },
-                                        onClick = {
-                                            viewModel.setCarHotspotInterfaceName(name)
-                                            ifaceMenuOpen = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider(modifier = Modifier.fillMaxWidth(0.5f))
-            Spacer(modifier = Modifier.height(16.dp))
-            SectionHeader("Known Phones")
-            Spacer(modifier = Modifier.height(4.dp))
-            if (knownPhones.isEmpty()) {
-                Text(
-                    "No phones connected yet. The first phone that connects will be added here automatically and can be set as the default.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            } else {
-                Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    knownPhones.forEach { kp ->
-                        val isDefault = kp.phoneId == defaultPhoneId
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (isDefault) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                                )
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        kp.friendlyName,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    if (isDefault) {
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            "DEFAULT",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    "id ${kp.phoneId.take(8)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (!isDefault) {
-                                androidx.compose.material3.TextButton(
-                                    onClick = { viewModel.setDefaultPhoneId(kp.phoneId) },
-                                ) {
-                                    Text("Set Default", fontSize = 12.sp)
-                                }
-                            }
-                            androidx.compose.material3.TextButton(
-                                onClick = { viewModel.forgetKnownPhone(kp.phoneId) },
-                            ) {
-                                Text("Forget", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
-        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.5f))
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // --- Manual IP (emulator/testing) ---
-        SectionHeader("Manual IP Address")
-        Spacer(modifier = Modifier.height(4.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Checkbox(
-                checked = uiState.manualIpEnabled,
-                onCheckedChange = { viewModel.updateManualIpEnabled(it) },
-            )
-            Spacer(modifier = Modifier.width(8.dp))
             Text(
-                "Specify companion IP manually",
-                style = MaterialTheme.typography.bodyLarge,
+                text = "Wi-Fi details sent to the phone",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.padding(horizontal = 16.dp),
             )
-        }
-
-        Text(
-            text = "For testing environments only (e.g., AAOS emulator on a PC). " +
-                    "In normal use, the car and phone find each other automatically via discovery.",
-            style = MaterialTheme.typography.bodySmall,
+            SettingsHelp(
+                text = "Enter the network the phone should join to reach this head unit — normally the car's own hotspot. " +
+                    "Enter the SSID, password, and BSSID manually, or send SSID/BSSID from the companion app over Bluetooth.",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
-
-            if (uiState.manualIpEnabled) {
-                Spacer(modifier = Modifier.height(8.dp))
-
-                val isValidIp = remember(uiState.manualIpAddress) {
-                    uiState.manualIpAddress.isBlank() || isValidIpv4(uiState.manualIpAddress)
+            LocalEchoTextField(
+                value = uiState.hotspotSsid,
+                onValueChange = { viewModel.updateHotspotSsid(it) },
+                externalValue = appliedWppConfig?.ssid,
+                externalValueVersion = appliedWppConfig?.version ?: 0L,
+                label = { Text("Network name (SSID)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            LocalEchoTextField(
+                value = uiState.hotspotPassword,
+                onValueChange = { viewModel.updateHotspotPassword(it) },
+                label = { Text("Password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                supportingText = { Text("Leave empty only if the network is genuinely open") },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            LocalEchoTextField(
+                value = uiState.wppChannelMhz,
+                onValueChange = { viewModel.updateWppChannelMhz(it) },
+                label = { Text("Hotspot frequency in MHz (optional)") },
+                singleLine = true,
+                supportingText = {
+                    Text(
+                        "e.g. 5805. Leave blank to advertise the common 5GHz channels. " +
+                            "The phone compares this against its own scan and refuses to " +
+                            "connect if there is no overlap — set it if the log shows " +
+                            "\"WiFi channels not supported\"."
+                    )
+                },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            var wppInterfaceMenuOpen by remember { mutableStateOf(false) }
+            var wppInterfaces by remember { mutableStateOf(viewModel.listCarHotspotInterfaces()) }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("WPP network interface", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        uiState.wppApInterface.ifBlank { AppPreferences.DEFAULT_WPP_AP_INTERFACE },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "All WPP advertising, discovery, and traffic is restricted to this interface. " +
+                            "GM EVs normally use ${AppPreferences.DEFAULT_WPP_AP_INTERFACE}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-
-                LocalEchoTextField(
-                    value = uiState.manualIpAddress,
-                    onValueChange = { filtered ->
-                        viewModel.updateManualIpAddress(filtered)
+                Box {
+                    FilledTonalButton(onClick = {
+                        wppInterfaces = viewModel.listCarHotspotInterfaces()
+                        wppInterfaceMenuOpen = true
+                    }) { Text("Choose") }
+                    androidx.compose.material3.DropdownMenu(
+                        expanded = wppInterfaceMenuOpen,
+                        onDismissRequest = { wppInterfaceMenuOpen = false },
+                    ) {
+                        if (wppInterfaces.isEmpty()) {
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("No active IPv4 interfaces") },
+                                onClick = { wppInterfaceMenuOpen = false },
+                                enabled = false,
+                            )
+                        } else {
+                            wppInterfaces.forEach { (name, ip) ->
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("$name  ($ip)") },
+                                    onClick = {
+                                        viewModel.updateWppApInterface(name)
+                                        wppInterfaceMenuOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        if (wppConfigBtStatus.contains("Listening", ignoreCase = true)) {
+                            viewModel.stopWppConfigListener()
+                        } else {
+                            viewModel.startWppConfigListener()
+                        }
                     },
-                    filter = { input -> input.filter { it.isDigit() || it == '.' } },
-                    label = { Text("Phone IP Address") },
-                    placeholder = { Text("e.g. 192.168.1.100") },
-                    singleLine = true,
-                    isError = !isValidIp,
-                    supportingText = if (!isValidIp) {
-                        { Text("Enter a valid IPv4 address (e.g. 192.168.1.100)") }
-                    } else null,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier
-                        .fillMaxWidth(0.5f)
-                        .padding(horizontal = 16.dp),
-                )
-                Text(
-                    text = "The IP address of the phone running the companion app. " +
-                            "Requires Save & Reconnect to take effect.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        if (wppConfigBtStatus.contains("Listening", ignoreCase = true)) {
+                            "Stop WPP config listener"
+                        } else {
+                            "Start WPP config listener"
+                        }
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            LocalEchoTextField(
+                value = uiState.wppBssid,
+                onValueChange = { viewModel.updateWppBssid(it) },
+                externalValue = appliedWppConfig?.bssid,
+                externalValueVersion = appliedWppConfig?.version ?: 0L,
+                label = { Text("Access point BSSID") },
+                singleLine = true,
+                isError = uiState.wppBssid.isNotBlank() && !BSSID_PATTERN.matches(uiState.wppBssid),
+                supportingText = {
+                    Text(
+                        if (uiState.wppBssid.isNotBlank() && !BSSID_PATTERN.matches(uiState.wppBssid)) {
+                            "Must look like aa:bb:cc:dd:ee:ff"
+                        } else {
+                            "The AP's MAC address. Required — the phone rejects the connection without it."
+                        }
+                    )
+                },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            val wppStatusColor = when {
+                wppConfigBtStatus.contains("Listening") || wppConfigBtStatus.contains("Applied") ->
+                    MaterialTheme.colorScheme.primary
+                wppConfigBtStatus.contains("failed", ignoreCase = true) ||
+                    wppConfigBtStatus.contains("not granted", ignoreCase = true) ||
+                    wppConfigBtStatus.contains("disabled", ignoreCase = true) ->
+                    MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .background(wppStatusColor, shape = MaterialTheme.shapes.small),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "WPP BT config listener: $wppConfigBtStatus",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayButtonToggle(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth(0.7f)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag),
+        )
     }
 }
 
@@ -589,17 +555,19 @@ private fun DisplayTab(
     viewModel: SettingsViewModel,
     uiState: SettingsUiState,
     onNavigateToSafeAreaEditor: () -> Unit,
+    onNavigateToCarPlaySafeAreaEditor: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
     ) {
+        SectionHeader("Shared")
         SectionHeader("Display Mode")
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        Text(
+        SettingsHelp(
             text = "Controls how the app interacts with AAOS system bars. " +
                     "Changes apply immediately. On some AAOS head units, the system may " +
                     "prevent apps from hiding bars. To change the video encoding resolution, " +
@@ -644,12 +612,647 @@ private fun DisplayTab(
 
         Spacer(modifier = Modifier.height(24.dp))
 
+        CarPlayDisplaySettingsSection(viewModel, onNavigateToCarPlaySafeAreaEditor)
+
+        SectionHeader("Android Auto")
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // --- DPI ---
+        SectionHeader("AA Display Density (DPI)")
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        // --- Layout Width Target (auto-negotiate only) ---
+        if (uiState.videoAutoNegotiate) {
+            SettingsHelp(
+                text = "Layout Width Target — scales DPI per resolution tier so AA always " +
+                        "sees the same dp width regardless of which tier the phone picks. " +
+                        "Controls card/search results sizing. 0 = off (use DPI slider below).",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth(0.7f)
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                data class LayoutPreset(val dp: Int, val label: String)
+                listOf(
+                    LayoutPreset(0, "Off"),
+                    LayoutPreset(960, "Compact"),
+                    LayoutPreset(1280, "Normal"),
+                    LayoutPreset(1920, "Wide"),
+                ).forEach { preset ->
+                    val isSelected = uiState.aaTargetLayoutWidthDp == preset.dp
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.clickable {
+                            viewModel.updateAaTargetLayoutWidthDp(preset.dp)
+                        }
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = preset.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (preset.dp > 0) {
+                                Text(
+                                    text = "${preset.dp}dp",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f)
+                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (uiState.aaTargetLayoutWidthDp > 0) {
+                // Show the computed DPI per tier when layout width is active
+                val tierInfo = listOf(
+                    "480p" to 800, "720p" to 1280, "1080p" to 1920,
+                    "1440p" to 2560, "4K" to 3840
+                ).joinToString(" · ") { (name, width) ->
+                    val dpi = (width * 160) / uiState.aaTargetLayoutWidthDp
+                    "$name→${maxOf(dpi, 80)}"
+                }
+                Text(
+                    text = "Per-tier DPI: $tierInfo",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        // DPI description — show different text depending on whether layout width target is active
+        if (uiState.aaTargetLayoutWidthDp > 0 && uiState.videoAutoNegotiate) {
+            SettingsHelp(
+                text = "Layout Width Target is active — DPI is computed automatically per tier. " +
+                        "The slider below is ignored in auto-negotiate mode when a target is set.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+        } else {
+            val recommendedDpi = when (uiState.aaResolution) {
+                "480p" -> 80
+                "720p" -> 107
+                "1440p" -> 213
+                "4k" -> 320
+                else -> 160
+            }
+
+            SettingsHelp(
+                text = "Controls how Android Auto sizes its UI elements. " +
+                        "Lower = more content, smaller text/icons. Higher = bigger text/icons, less content.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+
+            // Expandable "How DPI works" info panel
+            var dpiInfoExpanded by remember { mutableStateOf(false) }
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier
+                    .fillMaxWidth(0.7f)
+                    .padding(bottom = 12.dp)
+                    .clickable { dpiInfoExpanded = !dpiInfoExpanded }
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.DisplaySettings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (dpiInfoExpanded) "How DPI works ▲" else "How DPI works ▼",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (dpiInfoExpanded) {
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // What it affects
+                        val currentWidthDp = if (!uiState.videoAutoNegotiate) {
+                            val (w, _) = when (uiState.aaResolution) {
+                                "480p" -> 800 to 480; "720p" -> 1280 to 720
+                                "1440p" -> 2560 to 1440; "4k" -> 3840 to 2160
+                                else -> 1920 to 1080
+                            }
+                            (w * 160) / uiState.aaDpi
+                        } else null
+
+                        Text(
+                            text = "DPI tells Android Auto how physically dense your display is. " +
+                                    "AA converts your pixel resolution into 'dp' (density-independent pixels) " +
+                                    "using the formula:\n\n" +
+                                    "    screenWidthDp = pixelWidth × 160 ÷ DPI\n\n" +
+                                    "This dp width determines how AA lays out its UI — card widths, " +
+                                    "search results panels, navigation rail, status bar height, and text size " +
+                                    "are all sized in dp.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = "AA layout breakpoints (from phone-side Phenotype flags):",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "  • < 880dp → Canonical (phone-like, narrow cards)\n" +
+                                    "  • 880–1240dp → Semi-widescreen (medium cards)\n" +
+                                    "  • > 1240dp → Full widescreen (wide cards, CoolWalk)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        if (currentWidthDp != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val layoutMode = when {
+                                currentWidthDp < 880 -> "Canonical"
+                                currentWidthDp < 1240 -> "Semi-widescreen"
+                                else -> "Full widescreen"
+                            }
+                            Text(
+                                text = "Your current setting: ${uiState.aaResolution} at DPI ${uiState.aaDpi} " +
+                                        "→ ${currentWidthDp}dp → $layoutMode",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = "Practical tips:\n" +
+                                    "• 160 DPI at 1080p = 1920dp (full widescreen, wide search results)\n" +
+                                    "• 320 DPI at 1080p = 960dp (semi-wide, narrower search results)\n" +
+                                    "• Higher DPI = smaller dp width = more compact AA layout\n" +
+                                    "• Text and icons also get physically smaller at higher DPI\n" +
+                                    "• Match DPI to resolution to keep consistent sizing:\n" +
+                                    "    480p→80  720p→107  1080p→160  1440p→213  4K→320",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            if (!uiState.videoAutoNegotiate && uiState.aaResolution != "1080p" && uiState.aaDpi != recommendedDpi) {
+                Text(
+                    text = "Recommended for ${uiState.aaResolution}: $recommendedDpi DPI (tap to apply)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF64B5F6),
+                    modifier = Modifier
+                        .padding(bottom = 8.dp)
+                        .clickable { viewModel.updateAaDpi(recommendedDpi) }
+                )
+            }
+        }
+
+        // Slider for custom DPI (80-640 range)
+        var sliderDpi by remember(uiState.aaDpi) { mutableIntStateOf(uiState.aaDpi) }
+        // Slider is disabled either when:
+        //  - target-dp mode is active in auto-negotiate (existing behaviour), or
+        //  - aaAutoDpi is on (auto-DPI overrides whatever the slider says).
+        val dpiSliderEnabled =
+            !(uiState.aaTargetLayoutWidthDp > 0 && uiState.videoAutoNegotiate) &&
+            !uiState.aaAutoDpi
+
+        // Auto-DPI toggle. When ON, density is computed at session start
+        // from panel DPI + render rect + codec margins so AA UI lands at
+        // native physical sizes regardless of display mode. When OFF, the
+        // manual slider value is sent literally.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Auto DPI",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                SettingsHelp(
+                    text = "Compute density from panel DPI, render rect, and codec margins. " +
+                        "Tracks display mode (fullscreen vs system UI visible) automatically.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = uiState.aaAutoDpi,
+                onCheckedChange = { viewModel.updateAaAutoDpi(it) },
+                modifier = Modifier.testTag("aaAutoDpi"),
+            )
+        }
+
+        Text(
+            text = "DPI: $sliderDpi",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (dpiSliderEnabled) Color.Unspecified
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+            modifier = Modifier.padding(bottom = 4.dp)
+        )
+        Slider(
+            value = sliderDpi.toFloat(),
+            onValueChange = { sliderDpi = it.toInt() },
+            onValueChangeFinished = { viewModel.updateAaDpi(sliderDpi) },
+            valueRange = 80f..640f,
+            steps = 0,
+            enabled = dpiSliderEnabled,
+            modifier = Modifier.fillMaxWidth(0.7f)
+        )
+
+        // Quick presets — laid out as chips, not aligned to slider
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(96, 132, 160, 200, 240, 320, 480).forEach { preset ->
+                val isSelected = uiState.aaDpi == preset
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.clickable {
+                        sliderDpi = preset
+                        viewModel.updateAaDpi(preset)
+                    }
+                ) {
+                    Text(
+                        text = "$preset",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // --- Video Scaling Mode ---
+        SectionHeader("Video Scaling")
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        SettingsHelp(
+            text = "How the video fits your screen. " +
+                    "Letterbox shows the full frame with black bars on the sides. " +
+                    "Crop fills the screen but cuts off top/bottom. " +
+                    "Requires reconnect (Save & Reconnect).",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+
+        listOf(
+            "letterbox" to "Letterbox (no crop, black bars on sides)",
+            "crop" to "Fill screen (set Pixel Aspect for correct proportions)",
+        ).forEach { (key, label) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth(0.7f)
+                    .clickable { viewModel.updateVideoScalingMode(key) }
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = uiState.videoScalingMode == key,
+                    onClick = { viewModel.updateVideoScalingMode(key) }
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (uiState.videoScalingMode == key) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // --- AA Video Margins ---
+        SectionHeader("AA Video Margins")
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        SettingsHelp(
+            text = "Tells the phone to letterbox its UI inside the encoded video. " +
+                    "Crop mode renders only the inner (non-margin) rect onto the panel " +
+                    "with uniform square-pixel scaling. Auto computes margins per-tier " +
+                    "from panel aspect ratio so any AA codec resolution lands correctly. " +
+                    "Disable Auto to send the literal values below " +
+                    "(0/0 = no margins, decoder stretches the full codec frame).",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Auto-compute margins",
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.width(220.dp),
+            )
+            Switch(
+                checked = uiState.aaAutoMargins,
+                onCheckedChange = { viewModel.updateAaAutoMargins(it) },
+                modifier = Modifier.testTag("aaAutoMargins"),
+            )
+        }
+
+        // Width Margin
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Width Margin",
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.width(140.dp),
+            )
+            LocalEchoTextField(
+                value = if (uiState.aaWidthMargin == 0) "" else uiState.aaWidthMargin.toString(),
+                onValueChange = { filtered ->
+                    val margin = filtered.toIntOrNull() ?: 0
+                    viewModel.updateAaWidthMargin(margin.coerceIn(0, 1000))
+                },
+                filter = { it.filter { c -> c.isDigit() } },
+                placeholder = { Text("0 (auto)") },
+                singleLine = true,
+                modifier = Modifier.width(120.dp).testTag("aaWidthMargin"),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("px", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        // Height Margin
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Height Margin",
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.width(140.dp),
+            )
+            LocalEchoTextField(
+                value = if (uiState.aaHeightMargin == 0) "" else uiState.aaHeightMargin.toString(),
+                onValueChange = { filtered ->
+                    val margin = filtered.toIntOrNull() ?: 0
+                    viewModel.updateAaHeightMargin(margin.coerceIn(0, 1000))
+                },
+                filter = { it.filter { c -> c.isDigit() } },
+                placeholder = { Text("0 (auto)") },
+                singleLine = true,
+                modifier = Modifier.width(120.dp).testTag("aaHeightMargin"),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("px", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // --- Viewing Distance / Decoder Depth (GM SDR fields) ---
+        // GM puts viewing_distance + decoder_additional_depth in every
+        // VideoConfiguration. The phone uses viewing_distance (mm from driver
+        // eye to screen) to pick text/icon sizes that look right at the
+        // actual seating distance. decoder_additional_depth tells the phone
+        // how many extra reordered frames the car can buffer (GM uses 1).
+        Text(
+            text = "Viewing distance & decoder depth (advanced)",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+        )
+        SettingsHelp(
+            text = "Sent in VideoConfiguration. Viewing distance = mm from driver eye " +
+                    "to display (GM uses ~700 for centre IP screens; tune per vehicle). " +
+                    "Decoder depth = extra reordered frames the head unit can buffer " +
+                    "(GM uses 1; raise only if you see B-frame stalls). 0 = omit field.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Viewing Distance",
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.width(140.dp),
+            )
+            LocalEchoTextField(
+                value = if (uiState.aaViewingDistanceMm == 0) "" else uiState.aaViewingDistanceMm.toString(),
+                onValueChange = { filtered ->
+                    val mm = filtered.toIntOrNull() ?: 0
+                    viewModel.updateAaViewingDistanceMm(mm.coerceIn(0, 5000))
+                },
+                filter = { it.filter { c -> c.isDigit() } },
+                placeholder = { Text("0 (omit)") },
+                singleLine = true,
+                modifier = Modifier.width(120.dp).testTag("aaViewingDistanceMm"),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("mm", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Decoder Add'l Depth",
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.width(140.dp),
+            )
+            LocalEchoTextField(
+                value = if (uiState.aaDecoderAdditionalDepth == 0) "" else uiState.aaDecoderAdditionalDepth.toString(),
+                onValueChange = { filtered ->
+                    val depth = filtered.toIntOrNull() ?: 0
+                    viewModel.updateAaDecoderAdditionalDepth(depth.coerceIn(0, 8))
+                },
+                filter = { it.filter { c -> c.isDigit() } },
+                placeholder = { Text("0 (omit)") },
+                singleLine = true,
+                modifier = Modifier.width(120.dp).testTag("aaDecoderAdditionalDepth"),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("frames", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // --- Pixel Aspect Ratio ---
+        SectionHeader("Pixel Aspect Ratio")
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        SettingsHelp(
+            text = "Compensates for wide displays in Crop mode. Off = square pixels (no compensation). " +
+                    "Auto = computed from your display's aspect ratio vs video aspect ratio. " +
+                    "Manual = enter a specific value. " +
+                    "Only matters in Crop mode — Letterbox constrains to 16:9 so no stretching occurs.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+
+        // Pixel aspect mode: -1=auto, 0=off, >0=manual
+        val pixelAspectMode = when {
+            uiState.aaPixelAspect == -1 -> "auto"
+            uiState.aaPixelAspect == 0 -> "off"
+            else -> "manual"
+        }
+        val pixelAspectModes = mapOf(
+            "off" to "Off (square pixels — no compensation)",
+            "auto" to "Auto (compute from display size, crop mode only)",
+            "manual" to "Manual (enter value)"
+        )
+
+        pixelAspectModes.forEach { (key, label) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth(0.7f)
+                    .clickable {
+                        when (key) {
+                            "off" -> viewModel.updateAaPixelAspect(0)
+                            "auto" -> viewModel.updateAaPixelAspect(-1)
+                            "manual" -> viewModel.updateAaPixelAspect(10000)
+                        }
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(
+                    selected = pixelAspectMode == key,
+                    onClick = {
+                        when (key) {
+                            "off" -> viewModel.updateAaPixelAspect(0)
+                            "auto" -> viewModel.updateAaPixelAspect(-1)
+                            "manual" -> viewModel.updateAaPixelAspect(10000)
+                        }
+                    },
+                )
+                Text(text = label, style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+
+        // Show manual input only when manual mode selected
+        if (pixelAspectMode == "manual") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth(0.7f)
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Value (×10⁴)",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.width(180.dp),
+                )
+                LocalEchoTextField(
+                    value = uiState.aaPixelAspect.toString(),
+                    onValueChange = { filtered ->
+                        val pa = filtered.toIntOrNull() ?: 10000
+                        viewModel.updateAaPixelAspect(pa.coerceIn(1, 30000))
+                    },
+                    filter = { it.filter { c -> c.isDigit() } },
+                    placeholder = { Text("10000") },
+                    singleLine = true,
+                    modifier = Modifier.width(140.dp).testTag("aaPixelAspect"),
+                )
+            }
+            SettingsHelp(
+                text = "10000 = 1:1 (no compensation). " +
+                        "Blazer EV 2914×1134 at 1080p ≈ 14454. " +
+                        "Higher = wider pixel compensation.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Text(
+            text = "Changes to video settings require an AA session reconnect (Save & Reconnect).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
         // --- AA Display Insets ---
         SectionHeader("AA Display Insets")
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        Text(
+        SettingsHelp(
             text = "Tells the phone where to keep critical AA UI (dropdowns, " +
                     "dialogs, FAB buttons) so they don't land on physical " +
                     "curves, AAOS chrome, or anywhere you don't want. " +
@@ -697,7 +1300,7 @@ private fun DisplayTab(
 
         // --- Drive Side ---
         Column {
-        SectionHeader("Drive Side")
+        SectionHeader("Android Auto Drive Side")
 
         Spacer(modifier = Modifier.height(4.dp))
 
@@ -738,7 +1341,7 @@ private fun DisplayTab(
         Spacer(modifier = Modifier.height(24.dp))
 
         // --- Features ---
-        SectionHeader("Features")
+        SectionHeader("Android Auto Features")
 
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -768,6 +1371,36 @@ private fun DisplayTab(
             )
         }
 
+        // Always in Park
+        Row(
+            modifier = Modifier
+                .fillMaxWidth(0.7f)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Always in Park",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Always tell the phone the car is parked, so Android Auto " +
+                        "keeps the on-screen keyboard and other features unlocked. " +
+                        "Off by default, which reports the car's real gear. " +
+                        "Only enable it if you are not the one driving — it disables " +
+                        "Android Auto's driving safety restrictions.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = uiState.alwaysInPark,
+                onCheckedChange = { viewModel.updateAlwaysInPark(it) },
+                modifier = Modifier.testTag("alwaysInParkToggle"),
+            )
+        }
+
         // Cluster Navigation
         Row(
             modifier = Modifier
@@ -781,8 +1414,8 @@ private fun DisplayTab(
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    text = "Show turn-by-turn directions on the instrument cluster.",
+                SettingsHelp(
+                    text = "Enable the cluster service to show turn-by-turn directions on the instrument cluster. Disable if your car doesn't have a cluster display or Templates Host. Takes effect on next connect.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -838,30 +1471,29 @@ private fun DisplayTab(
             modifier = Modifier.padding(bottom = 12.dp)
         )
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Stats Button",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Floating button to toggle performance stats overlay.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = uiState.overlayStatsButton,
-                onCheckedChange = { viewModel.updateOverlayStatsButton(it) },
-                modifier = Modifier.testTag("overlayStatsToggle"),
-            )
-        }
+        OverlayButtonToggle(
+            title = "Stats Button",
+            description = "Floating button to toggle performance stats overlay.",
+            checked = uiState.overlayStatsButton,
+            onCheckedChange = viewModel::updateOverlayStatsButton,
+            testTag = "overlayStatsToggle",
+        )
+
+        OverlayButtonToggle(
+            title = "Phone Switcher Button",
+            description = "Floating button to choose the active phone in Car Hotspot mode.",
+            checked = uiState.overlayPhoneSwitchButton,
+            onCheckedChange = viewModel::updateOverlayPhoneSwitchButton,
+            testTag = "overlayPhoneSwitchToggle",
+        )
+
+        OverlayButtonToggle(
+            title = "Reconnect Button",
+            description = "Floating button that runs the same action as Save & Reconnect.",
+            checked = uiState.overlayReconnectButton,
+            onCheckedChange = viewModel::updateOverlayReconnectButton,
+            testTag = "overlayReconnectToggle",
+        )
 
         Spacer(modifier = Modifier.height(24.dp))
 
@@ -1022,11 +1654,64 @@ private fun VideoTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
     ) {
+        CarPlayVideoSettingsSection(viewModel)
+
+        SectionHeader("Android Auto")
         SectionHeader("Video Negotiation")
 
         Spacer(modifier = Modifier.height(4.dp))
 
         Text(
+            text = "GAL / PDK protocol version",
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+        )
+        SettingsHelp(
+            text = "The requested version activates cumulative phone behavior. Use 1.7 as the " +
+                    "compatibility fallback; 6.0 enables modern video envelopes and the short HEVC keyframe policy.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        GalProtocolPolicy.supportedVersions.forEach { version ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth(0.7f)
+                    .clickable { viewModel.updateGalVersion(version) }
+                    .padding(vertical = 6.dp)
+                    .testTag("galVersion_$version"),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(
+                    selected = uiState.galVersion == version,
+                    onClick = { viewModel.updateGalVersion(version) },
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = when (version) {
+                        "1.7" -> "1.7 — legacy compatibility"
+                        "4.3" -> "4.3 — modern display metadata"
+                        "5.0" -> "5.0 — ackless audio, one codec family"
+                        "5.1" -> "5.1 — media options and EV forecast"
+                        else -> "6.0 — default; modern video and short HEVC keyframes"
+                    },
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+            }
+        }
+        SettingsHelp(
+            text = "Save & Reconnect applies the selected raw HU-requested version. " +
+                    "GAL 6.0 is verified over USB and wireless with H.265 at 1440p.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 20.dp),
+        )
+
+        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        SettingsHelp(
             text = "When enabled, the phone picks the best codec and resolution it supports. " +
                     "Disable to manually choose a specific codec and resolution.",
             style = MaterialTheme.typography.bodyMedium,
@@ -1065,11 +1750,11 @@ private fun VideoTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        Text(
+        SettingsHelp(
             text = "Video codec the phone uses to encode the AA stream. " +
-                    "H.264 is the safe default — instant clean startup, capped at 1080p. " +
-                    "H.265 supports up to 4K but may show a brief green/distorted picture " +
-                    "for the first 30–60 seconds while the phone's encoder warms up.",
+                    "H.264 supports resolutions through 1080p. H.265 / HEVC supports " +
+                    "1440p and 4K. With GAL 6.0, H.265 startup is verified over USB and wireless " +
+                    "with one IDR every 120 frames.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 12.dp)
@@ -1077,8 +1762,8 @@ private fun VideoTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
 
         val isHighRes = uiState.aaResolution in listOf("1440p", "4k", "1440p_p", "4k_p")
         listOf(
-            Triple("h264", "H.264", " (Recommended)"),
-            Triple("h265", "H.265 / HEVC", if (isHighRes) " — needed for 1440p/4K" else " — green-startup risk"),
+            Triple("h264", "H.264", " — through 1080p"),
+            Triple("h265", "H.265 / HEVC", if (isHighRes) " — selected for 1440p/4K" else " — supports 1440p/4K"),
             Triple("vp9", "VP9", ""),
         ).forEach { (key, label, suffix) ->
             Row(
@@ -1155,27 +1840,25 @@ private fun VideoTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
 
         Text(
             text = "Resolution tier the phone encodes at. Higher = better quality, more bandwidth. " +
-                    "H.265 or VP9 recommended for 1440p/4K. Phone AA developer settings may need " +
-                    "to be enabled for resolutions above 1080p.",
+                    "H.265 or VP9 recommended for 1440p/4K.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 12.dp)
         )
 
         listOf(
-            Triple("480p", "480p (800×480)", false),
-            Triple("720p", "720p (1280×720)", false),
-            Triple("1080p", "1080p (1920×1080)", false),
-            Triple("1440p", "1440p (2560×1440)", true),
-            Triple("4k", "4K (3840×2160)", true),
+            "480p" to "480p (800×480)",
+            "720p" to "720p (1280×720)",
+            "1080p" to "1080p (1920×1080)",
+            "1440p" to "1440p (2560×1440)",
+            "4k" to "4K (3840×2160)",
             // Portrait variants — AA enum has 9:16 mirrors of 720p+ for tall
             // panels. No 480p portrait in the spec.
-            Triple("720p_p", "720p portrait (720×1280)", false),
-            Triple("1080p_p", "1080p portrait (1080×1920)", false),
-            Triple("1440p_p", "1440p portrait (1440×2560)", true),
-            Triple("4k_p", "4K portrait (2160×3840)", true),
-        ).forEach { (key, label, isHighRes) ->
-            val warningColor = Color(0xFFFFB74D)
+            "720p_p" to "720p portrait (720×1280)",
+            "1080p_p" to "1080p portrait (1080×1920)",
+            "1440p_p" to "1440p portrait (1440×2560)",
+            "4k_p" to "4K portrait (2160×3840)",
+        ).forEach { (key, label) ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth(0.7f)
@@ -1189,21 +1872,11 @@ private fun VideoTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
                     onClick = { viewModel.updateAaResolution(key) }
                 )
                 Spacer(modifier = Modifier.width(12.dp))
-                Column {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (uiState.aaResolution == key) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isHighRes) warningColor else Color.Unspecified,
-                    )
-                    if (isHighRes) {
-                        Text(
-                            text = "AA Developer Mode required on phone",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = warningColor,
-                        )
-                    }
-                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (uiState.aaResolution == key) FontWeight.SemiBold else FontWeight.Normal,
+                )
             }
         }
 
@@ -1215,630 +1888,64 @@ private fun VideoTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // --- DPI ---
-        SectionHeader("AA Display Density (DPI)")
+        SectionHeader("Seed keyframe thresholds")
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // --- Layout Width Target (auto-negotiate only) ---
-        if (uiState.videoAutoNegotiate) {
-            Text(
-                text = "Layout Width Target — scales DPI per resolution tier so AA always " +
-                        "sees the same dp width regardless of which tier the phone picks. " +
-                        "Controls card/search results sizing. 0 = off (use DPI slider below).",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 12.dp)
-            )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth(0.7f)
-                    .padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                data class LayoutPreset(val dp: Int, val label: String)
-                listOf(
-                    LayoutPreset(0, "Off"),
-                    LayoutPreset(960, "Compact"),
-                    LayoutPreset(1280, "Normal"),
-                    LayoutPreset(1920, "Wide"),
-                ).forEach { preset ->
-                    val isSelected = uiState.aaTargetLayoutWidthDp == preset.dp
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = if (isSelected) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.clickable {
-                            viewModel.updateAaTargetLayoutWidthDp(preset.dp)
-                        }
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = preset.label,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (preset.dp > 0) {
-                                Text(
-                                    text = "${preset.dp}dp",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f)
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (uiState.aaTargetLayoutWidthDp > 0) {
-                // Show the computed DPI per tier when layout width is active
-                val tierInfo = listOf(
-                    "480p" to 800, "720p" to 1280, "1080p" to 1920,
-                    "1440p" to 2560, "4K" to 3840
-                ).joinToString(" · ") { (name, width) ->
-                    val dpi = (width * 160) / uiState.aaTargetLayoutWidthDp
-                    "$name→${maxOf(dpi, 80)}"
-                }
-                Text(
-                    text = "Per-tier DPI: $tierInfo",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-        }
-
-        // DPI description — show different text depending on whether layout width target is active
-        if (uiState.aaTargetLayoutWidthDp > 0 && uiState.videoAutoNegotiate) {
-            Text(
-                text = "Layout Width Target is active — DPI is computed automatically per tier. " +
-                        "The slider below is ignored in auto-negotiate mode when a target is set.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.padding(bottom = 12.dp)
-            )
-        } else {
-            val recommendedDpi = when (uiState.aaResolution) {
-                "480p" -> 80
-                "720p" -> 107
-                "1440p" -> 213
-                "4k" -> 320
-                else -> 160
-            }
-
-            Text(
-                text = "Controls how Android Auto sizes its UI elements. " +
-                        "Lower = more content, smaller text/icons. Higher = bigger text/icons, less content.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 8.dp)
-            )
-
-            // Expandable "How DPI works" info panel
-            var dpiInfoExpanded by remember { mutableStateOf(false) }
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier
-                    .fillMaxWidth(0.7f)
-                    .padding(bottom = 12.dp)
-                    .clickable { dpiInfoExpanded = !dpiInfoExpanded }
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.DisplaySettings,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (dpiInfoExpanded) "How DPI works ▲" else "How DPI works ▼",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    if (dpiInfoExpanded) {
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        // What it affects
-                        val currentWidthDp = if (!uiState.videoAutoNegotiate) {
-                            val (w, _) = when (uiState.aaResolution) {
-                                "480p" -> 800 to 480; "720p" -> 1280 to 720
-                                "1440p" -> 2560 to 1440; "4k" -> 3840 to 2160
-                                else -> 1920 to 1080
-                            }
-                            (w * 160) / uiState.aaDpi
-                        } else null
-
-                        Text(
-                            text = "DPI tells Android Auto how physically dense your display is. " +
-                                    "AA converts your pixel resolution into 'dp' (density-independent pixels) " +
-                                    "using the formula:\n\n" +
-                                    "    screenWidthDp = pixelWidth × 160 ÷ DPI\n\n" +
-                                    "This dp width determines how AA lays out its UI — card widths, " +
-                                    "search results panels, navigation rail, status bar height, and text size " +
-                                    "are all sized in dp.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text(
-                            text = "AA layout breakpoints (from phone-side Phenotype flags):",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = "  • < 880dp → Canonical (phone-like, narrow cards)\n" +
-                                    "  • 880–1240dp → Semi-widescreen (medium cards)\n" +
-                                    "  • > 1240dp → Full widescreen (wide cards, CoolWalk)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-
-                        if (currentWidthDp != null) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            val layoutMode = when {
-                                currentWidthDp < 880 -> "Canonical"
-                                currentWidthDp < 1240 -> "Semi-widescreen"
-                                else -> "Full widescreen"
-                            }
-                            Text(
-                                text = "Your current setting: ${uiState.aaResolution} at DPI ${uiState.aaDpi} " +
-                                        "→ ${currentWidthDp}dp → $layoutMode",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text(
-                            text = "Practical tips:\n" +
-                                    "• 160 DPI at 1080p = 1920dp (full widescreen, wide search results)\n" +
-                                    "• 320 DPI at 1080p = 960dp (semi-wide, narrower search results)\n" +
-                                    "• Higher DPI = smaller dp width = more compact AA layout\n" +
-                                    "• Text and icons also get physically smaller at higher DPI\n" +
-                                    "• Match DPI to resolution to keep consistent sizing:\n" +
-                                    "    480p→80  720p→107  1080p→160  1440p→213  4K→320",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-
-            if (!uiState.videoAutoNegotiate && uiState.aaResolution != "1080p" && uiState.aaDpi != recommendedDpi) {
-                Text(
-                    text = "Recommended for ${uiState.aaResolution}: $recommendedDpi DPI (tap to apply)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF64B5F6),
-                    modifier = Modifier
-                        .padding(bottom = 8.dp)
-                        .clickable { viewModel.updateAaDpi(recommendedDpi) }
-                )
-            }
-        }
-
-        // Slider for custom DPI (80-640 range)
-        var sliderDpi by remember(uiState.aaDpi) { mutableIntStateOf(uiState.aaDpi) }
-        // Slider is disabled either when:
-        //  - target-dp mode is active in auto-negotiate (existing behaviour), or
-        //  - aaAutoDpi is on (auto-DPI overrides whatever the slider says).
-        val dpiSliderEnabled =
-            !(uiState.aaTargetLayoutWidthDp > 0 && uiState.videoAutoNegotiate) &&
-            !uiState.aaAutoDpi
-
-        // Auto-DPI toggle. When ON, density is computed at session start
-        // from panel DPI + render rect + codec margins so AA UI lands at
-        // native physical sizes regardless of display mode. When OFF, the
-        // manual slider value is sent literally.
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Auto DPI",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Compute density from panel DPI, render rect, and codec margins. " +
-                        "Tracks display mode (fullscreen vs system UI visible) automatically.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = uiState.aaAutoDpi,
-                onCheckedChange = { viewModel.updateAaAutoDpi(it) },
-                modifier = Modifier.testTag("aaAutoDpi"),
-            )
-        }
-
-        Text(
-            text = "DPI: $sliderDpi",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (dpiSliderEnabled) Color.Unspecified
-                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-            modifier = Modifier.padding(bottom = 4.dp)
-        )
-        Slider(
-            value = sliderDpi.toFloat(),
-            onValueChange = { sliderDpi = it.toInt() },
-            onValueChangeFinished = { viewModel.updateAaDpi(sliderDpi) },
-            valueRange = 80f..640f,
-            steps = 0,
-            enabled = dpiSliderEnabled,
-            modifier = Modifier.fillMaxWidth(0.7f)
-        )
-
-        // Quick presets — laid out as chips, not aligned to slider
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(top = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf(96, 132, 160, 200, 240, 320, 480).forEach { preset ->
-                val isSelected = uiState.aaDpi == preset
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.clickable {
-                        sliderDpi = preset
-                        viewModel.updateAaDpi(preset)
-                    }
-                ) {
-                    Text(
-                        text = "$preset",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // --- Video Scaling Mode ---
-        SectionHeader("Video Scaling")
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        Text(
-            text = "How the video fits your screen. " +
-                    "Letterbox shows the full frame with black bars on the sides. " +
-                    "Crop fills the screen but cuts off top/bottom. " +
-                    "Requires reconnect (Save & Reconnect).",
+        SettingsHelp(
+            text = "Keyframes smaller than the selected codec's threshold are treated as " +
+                "startup placeholders and decoded silently for 2.5 seconds. Set 0 to disable " +
+                "the guard for that codec. Defaults come from uploaded vehicle logs: H.264 " +
+                "10,000 bytes, H.265 4,096 bytes, VP9 disabled. Requires Save & Reconnect.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 12.dp)
+            modifier = Modifier.fillMaxWidth(0.7f).padding(bottom = 12.dp),
+        )
+
+        data class SeedThresholdOption(
+            val testTag: String,
+            val label: String,
+            val value: Int,
+            val onChange: (Int) -> Unit,
         )
 
         listOf(
-            "letterbox" to "Letterbox (no crop, black bars on sides)",
-            "crop" to "Fill screen (set Pixel Aspect for correct proportions)",
-        ).forEach { (key, label) ->
-            Row(
+            SeedThresholdOption(
+                "seedThreshold_h264",
+                "H.264 seed cutoff (bytes)",
+                uiState.videoSeedThresholdH264,
+                viewModel::updateVideoSeedThresholdH264,
+            ),
+            SeedThresholdOption(
+                "seedThreshold_h265",
+                "H.265 / HEVC seed cutoff (bytes)",
+                uiState.videoSeedThresholdH265,
+                viewModel::updateVideoSeedThresholdH265,
+            ),
+            SeedThresholdOption(
+                "seedThreshold_vp9",
+                "VP9 seed cutoff (bytes)",
+                uiState.videoSeedThresholdVp9,
+                viewModel::updateVideoSeedThresholdVp9,
+            ),
+        ).forEach { option ->
+            LocalEchoTextField(
+                value = option.value.toString(),
+                onValueChange = { raw ->
+                    option.onChange(raw.filter(Char::isDigit).take(7).toIntOrNull() ?: 0)
+                },
+                label = { Text(option.label) },
+                supportingText = { Text("0 disables this codec's seed filter") },
+                singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth(0.7f)
-                    .clickable { viewModel.updateVideoScalingMode(key) }
-                    .padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                RadioButton(
-                    selected = uiState.videoScalingMode == key,
-                    onClick = { viewModel.updateVideoScalingMode(key) }
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (uiState.videoScalingMode == key) FontWeight.SemiBold else FontWeight.Normal,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // --- AA Video Margins ---
-        SectionHeader("AA Video Margins")
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        Text(
-            text = "Tells the phone to letterbox its UI inside the encoded video. " +
-                    "Crop mode renders only the inner (non-margin) rect onto the panel " +
-                    "with uniform square-pixel scaling. Auto computes margins per-tier " +
-                    "from panel aspect ratio so any AA codec resolution lands correctly. " +
-                    "Disable Auto to send the literal values below " +
-                    "(0/0 = no margins, decoder stretches the full codec frame).",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 12.dp)
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Auto-compute margins",
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.width(220.dp),
-            )
-            Switch(
-                checked = uiState.aaAutoMargins,
-                onCheckedChange = { viewModel.updateAaAutoMargins(it) },
-                modifier = Modifier.testTag("aaAutoMargins"),
-            )
-        }
-
-        // Width Margin
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Width Margin",
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.width(140.dp),
-            )
-            LocalEchoTextField(
-                value = if (uiState.aaWidthMargin == 0) "" else uiState.aaWidthMargin.toString(),
-                onValueChange = { filtered ->
-                    val margin = filtered.toIntOrNull() ?: 0
-                    viewModel.updateAaWidthMargin(margin.coerceIn(0, 1000))
-                },
-                filter = { it.filter { c -> c.isDigit() } },
-                placeholder = { Text("0 (auto)") },
-                singleLine = true,
-                modifier = Modifier.width(120.dp).testTag("aaWidthMargin"),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("px", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
-        // Height Margin
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Height Margin",
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.width(140.dp),
-            )
-            LocalEchoTextField(
-                value = if (uiState.aaHeightMargin == 0) "" else uiState.aaHeightMargin.toString(),
-                onValueChange = { filtered ->
-                    val margin = filtered.toIntOrNull() ?: 0
-                    viewModel.updateAaHeightMargin(margin.coerceIn(0, 1000))
-                },
-                filter = { it.filter { c -> c.isDigit() } },
-                placeholder = { Text("0 (auto)") },
-                singleLine = true,
-                modifier = Modifier.width(120.dp).testTag("aaHeightMargin"),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("px", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // --- Viewing Distance / Decoder Depth (GM SDR fields) ---
-        // GM puts viewing_distance + decoder_additional_depth in every
-        // VideoConfiguration. The phone uses viewing_distance (mm from driver
-        // eye to screen) to pick text/icon sizes that look right at the
-        // actual seating distance. decoder_additional_depth tells the phone
-        // how many extra reordered frames the car can buffer (GM uses 1).
-        Text(
-            text = "Viewing distance & decoder depth (advanced)",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
-        )
-        Text(
-            text = "Sent in VideoConfiguration. Viewing distance = mm from driver eye " +
-                    "to display (GM uses ~700 for centre IP screens; tune per vehicle). " +
-                    "Decoder depth = extra reordered frames the head unit can buffer " +
-                    "(GM uses 1; raise only if you see B-frame stalls). 0 = omit field.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 12.dp)
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Viewing Distance",
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.width(140.dp),
-            )
-            LocalEchoTextField(
-                value = if (uiState.aaViewingDistanceMm == 0) "" else uiState.aaViewingDistanceMm.toString(),
-                onValueChange = { filtered ->
-                    val mm = filtered.toIntOrNull() ?: 0
-                    viewModel.updateAaViewingDistanceMm(mm.coerceIn(0, 5000))
-                },
-                filter = { it.filter { c -> c.isDigit() } },
-                placeholder = { Text("0 (omit)") },
-                singleLine = true,
-                modifier = Modifier.width(120.dp).testTag("aaViewingDistanceMm"),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("mm", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Decoder Add'l Depth",
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.width(140.dp),
-            )
-            LocalEchoTextField(
-                value = if (uiState.aaDecoderAdditionalDepth == 0) "" else uiState.aaDecoderAdditionalDepth.toString(),
-                onValueChange = { filtered ->
-                    val depth = filtered.toIntOrNull() ?: 0
-                    viewModel.updateAaDecoderAdditionalDepth(depth.coerceIn(0, 8))
-                },
-                filter = { it.filter { c -> c.isDigit() } },
-                placeholder = { Text("0 (omit)") },
-                singleLine = true,
-                modifier = Modifier.width(120.dp).testTag("aaDecoderAdditionalDepth"),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("frames", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        HorizontalDivider(modifier = Modifier.fillMaxWidth(0.7f))
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // --- Pixel Aspect Ratio ---
-        SectionHeader("Pixel Aspect Ratio")
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        Text(
-            text = "Compensates for wide displays in Crop mode. Off = square pixels (no compensation). " +
-                    "Auto = computed from your display's aspect ratio vs video aspect ratio. " +
-                    "Manual = enter a specific value. " +
-                    "Only matters in Crop mode — Letterbox constrains to 16:9 so no stretching occurs.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 12.dp)
-        )
-
-        // Pixel aspect mode: -1=auto, 0=off, >0=manual
-        val pixelAspectMode = when {
-            uiState.aaPixelAspect == -1 -> "auto"
-            uiState.aaPixelAspect == 0 -> "off"
-            else -> "manual"
-        }
-        val pixelAspectModes = mapOf(
-            "off" to "Off (square pixels — no compensation)",
-            "auto" to "Auto (compute from display size, crop mode only)",
-            "manual" to "Manual (enter value)"
-        )
-
-        pixelAspectModes.forEach { (key, label) ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth(0.7f)
-                    .clickable {
-                        when (key) {
-                            "off" -> viewModel.updateAaPixelAspect(0)
-                            "auto" -> viewModel.updateAaPixelAspect(-1)
-                            "manual" -> viewModel.updateAaPixelAspect(10000)
-                        }
-                    }
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RadioButton(
-                    selected = pixelAspectMode == key,
-                    onClick = {
-                        when (key) {
-                            "off" -> viewModel.updateAaPixelAspect(0)
-                            "auto" -> viewModel.updateAaPixelAspect(-1)
-                            "manual" -> viewModel.updateAaPixelAspect(10000)
-                        }
-                    },
-                )
-                Text(text = label, style = MaterialTheme.typography.bodyLarge)
-            }
-        }
-
-        // Show manual input only when manual mode selected
-        if (pixelAspectMode == "manual") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth(0.7f)
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Value (×10⁴)",
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.width(180.dp),
-                )
-                LocalEchoTextField(
-                    value = uiState.aaPixelAspect.toString(),
-                    onValueChange = { filtered ->
-                        val pa = filtered.toIntOrNull() ?: 10000
-                        viewModel.updateAaPixelAspect(pa.coerceIn(1, 30000))
-                    },
-                    filter = { it.filter { c -> c.isDigit() } },
-                    placeholder = { Text("10000") },
-                    singleLine = true,
-                    modifier = Modifier.width(140.dp).testTag("aaPixelAspect"),
-                )
-            }
-            Text(
-                text = "10000 = 1:1 (no compensation). " +
-                        "Blazer EV 2914×1134 at 1080p ≈ 14454. " +
-                        "Higher = wider pixel compensation.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    .padding(vertical = 4.dp)
+                    .testTag(option.testTag),
             )
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-
-        Text(
-            text = "Changes to video settings require an AA session reconnect (Save & Reconnect).",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Text("Android Auto video changes apply with Save & Reconnect.", style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -1867,6 +1974,46 @@ private val mappableActions = listOf(
     MappableAction(5, "Call", "Answer phone call"),
     MappableAction(6, "End Call", "Hang up phone call"),
 )
+
+@Composable
+private fun DialogKeyCaptureWindowHook() {
+    val dialogView = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(dialogView) {
+        val provider = com.openautolink.app.input.findDialogWindowProvider(dialogView)
+        val window = provider?.window
+        val original = window?.callback
+        val callback = if (original != null) {
+            object : android.view.Window.Callback by original {
+                override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                    com.openautolink.app.diagnostics.OalLog.i(
+                        "KeyRemapDialog",
+                        "Dialog window dispatchKeyEvent: keycode=${event.keyCode} " +
+                            "(${android.view.KeyEvent.keyCodeToString(event.keyCode)}) " +
+                            "action=${event.action} source=0x${Integer.toHexString(event.source)}",
+                    )
+                    if (com.openautolink.app.input.KeyCaptureBus.handle(event)) return true
+                    return original.dispatchKeyEvent(event)
+                }
+            }
+        } else {
+            null
+        }
+        com.openautolink.app.diagnostics.OalLog.i(
+            "KeyRemapDialog",
+            "Window hook setup: providerFound=${provider != null} " +
+                "windowFound=${window != null} originalCallbackPresent=${original != null} " +
+                "installed=${callback != null}",
+        )
+        if (window != null && callback != null) {
+            window.callback = callback
+        }
+        onDispose {
+            if (window != null && callback != null && window.callback === callback) {
+                window.callback = original
+            }
+        }
+    }
+}
 
 @Composable
 private fun InputTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
@@ -1904,7 +2051,7 @@ private fun InputTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
         Text(
             text = "Map physical buttons (steering wheel, remote) to Android Auto actions. " +
                     "Tap an action, then press the physical button you want to assign. " +
-                    "Requires Save & Reconnect.",
+                    "Key assignments apply immediately and persist across reconnects.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 12.dp)
@@ -2012,50 +2159,12 @@ private fun InputTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
             }
         }
 
-        // Hook the dialog's own Window so steering-wheel keys delivered to
-        // the dialog window get routed into KeyCaptureBus.
-        val dialogView = androidx.compose.ui.platform.LocalView.current
-        DisposableEffect(target, dialogView) {
-            var node: android.view.ViewParent? = dialogView.parent
-            var provider: androidx.compose.ui.window.DialogWindowProvider? = null
-            while (node != null) {
-                if (node is androidx.compose.ui.window.DialogWindowProvider) {
-                    provider = node
-                    break
-                }
-                node = (node as? android.view.View)?.parent
-            }
-            val window = provider?.window
-            val original = window?.callback
-            com.openautolink.app.diagnostics.OalLog.i(
-                "KeyRemapDialog",
-                "Window hook setup: providerFound=${provider != null} " +
-                    "windowFound=${window != null} originalCallbackPresent=${original != null}",
-            )
-            if (window != null && original != null) {
-                window.callback = object : android.view.Window.Callback by original {
-                    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-                        com.openautolink.app.diagnostics.OalLog.i(
-                            "KeyRemapDialog",
-                            "Dialog window dispatchKeyEvent: keycode=${event.keyCode} " +
-                                "(${android.view.KeyEvent.keyCodeToString(event.keyCode)}) " +
-                                "action=${event.action} source=0x${Integer.toHexString(event.source)}",
-                        )
-                        if (com.openautolink.app.input.KeyCaptureBus.handle(event)) return true
-                        return original.dispatchKeyEvent(event)
-                    }
-                }
-            }
-            onDispose {
-                if (window != null && original != null) window.callback = original
-            }
-        }
-
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { captureTarget = null; lastDetectedKey = null },
             title = { Text("Assign key to: ${target.label}") },
             text = {
                 Column {
+                    DialogKeyCaptureWindowHook()
                     Text("Press any physical button (steering wheel, remote, keyboard) now.")
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
@@ -2092,7 +2201,7 @@ private fun InputTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
                 }
             },
             dismissButton = {
-                Button(onClick = { captureTarget = null }) {
+                Button(onClick = { captureTarget = null; lastDetectedKey = null }) {
                     Text("Cancel")
                 }
             },
@@ -2160,43 +2269,20 @@ private fun AudioTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth(0.7f)
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Route calls through car (experimental)",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Stream in-call audio over Android Auto so the car " +
-                        "mic and speakers are used even when Bluetooth Call " +
-                        "audio is disabled on the phone. Known to crash the AA " +
-                        "session on some phones — leave off unless you've tested it. " +
-                        "Requires Save & Reconnect.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = uiState.callAudioViaCar,
-                onCheckedChange = { viewModel.updateCallAudioViaCar(it) },
-                modifier = Modifier.testTag("callAudioViaCarToggle"),
-            )
-        }
+        Text(
+            text = "Android Auto routes call audio through your phone's Bluetooth pairing, not through OpenAutoLink. " +
+                "With \"Call audio\" enabled on the phone for this car's BT pairing, calls play through the car " +
+                "speakers and the car's built-in phone app takes the screen during the call. With \"Call audio\" " +
+                "disabled, AA shows its in-projection call card and audio plays through the phone earpiece. " +
+                "This matches every factory head unit.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth(0.7f).padding(bottom = 12.dp),
+        )
 
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // BT MAC override — for AAOS builds where Settings.Secure[
-        // "bluetooth_address"] / BluetoothAdapter.getAddress() return empty
-        // or 02:00:00:00:00:00. Without a real MAC in the SDR's
-        // bluetooth_service.car_address, the phone won't route call audio
-        // over Android Auto. User can read the real MAC from AAOS Settings
-        // -> About -> Bluetooth address and paste it here.
+        // BT MAC override — used in the SDR's bluetooth_service.car_address.
+        // Some phones won't enter wireless AA pairing without a valid car MAC.
+        // Does NOT affect call audio routing.
         Column(
             modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 8.dp),
         ) {
@@ -2206,11 +2292,11 @@ private fun AudioTab(viewModel: SettingsViewModel, uiState: SettingsUiState) {
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Leave blank to auto-detect. If auto-detect returns empty " +
-                    "or 02:00:00:00:00:00, calls won't route through the car. " +
-                    "Read your head unit's BT MAC from Settings → About → " +
-                    "Bluetooth address and paste it here (format AA:BB:CC:DD:EE:FF). " +
-                    "Requires Save & Reconnect.",
+                text = "Override the Bluetooth MAC reported to the phone in the AA Service Discovery " +
+                    "Response. Leave blank to auto-detect. Some phones won't enter wireless AA pairing " +
+                    "if auto-detect returns empty or 02:00:00:00:00:00. Read the head unit's BT MAC from " +
+                    "Settings → About → Bluetooth address and paste it here (format AA:BB:CC:DD:EE:FF). " +
+                    "Does NOT affect call audio routing. Requires Save & Reconnect.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 8.dp),
@@ -2337,8 +2423,25 @@ private fun SettingRow(label: String, value: String) {
     }
 }
 
+/** Explanations are opt-in; values, controls, errors and safety warnings remain visible. */
 @Composable
-private fun SectionHeader(title: String) {
+internal fun SettingsHelp(
+    text: String,
+    style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.bodyMedium,
+    color: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(modifier) {
+        androidx.compose.material3.TextButton(onClick = { expanded = !expanded }) {
+            Text(if (expanded) "Hide details" else "Details")
+        }
+        if (expanded) Text(text, style = style, color = color)
+    }
+}
+
+@Composable
+internal fun SectionHeader(title: String) {
     Text(
         text = title,
         style = MaterialTheme.typography.headlineSmall,
@@ -2368,6 +2471,7 @@ private fun DiagnosticsSettingsTab(
     uiState: SettingsUiState,
     onNavigateToDiagnostics: () -> Unit,
 ) {
+    val contributionStatus by com.openautolink.app.diagnostics.EvContributionService.status.collectAsStateWithLifecycle()
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2429,6 +2533,29 @@ private fun DiagnosticsSettingsTab(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                Text("Always Log (maintainer)", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Automatically start file logging whenever the projection " +
+                        "screen comes up, so a whole drive is captured without " +
+                        "remembering to toggle it on. Persisted — stays on across " +
+                        "drives and reconnects until turned off. Uses internal " +
+                        "storage (no USB required). Recommended only for the " +
+                        "maintainer capturing intermittent issues.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = uiState.logPersistEnabled,
+                onCheckedChange = { viewModel.updateLogPersistEnabled(it) },
+                modifier = Modifier.testTag("logPersistToggle"),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text("Always Log to USB", style = MaterialTheme.typography.bodyLarge)
                 Text(
                     "Automatically start file logging whenever the app is running, " +
@@ -2453,13 +2580,17 @@ private fun DiagnosticsSettingsTab(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Include Full Logcat", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    "Also capture the full Android logcat for our app's process " +
-                        "(native C++/JNI, AOSP framework, MediaCodec, AudioTrack, " +
-                        "Binder, Surface). Saves to logcat_<timestamp>.log. " +
-                        "AAOS does not allow apps to read system-wide logs without " +
-                        "root, so other apps and PowerManager events are not " +
-                        "included. Significantly larger files — only enable when " +
-                        "actively troubleshooting.",
+                    "On by default. Captures the full Android logcat for this " +
+                        "app's process (native C++/JNI, AOSP framework, MediaCodec, " +
+                        "AudioTrack, Binder, Surface) alongside the normal log, so " +
+                        "every log upload includes it. This is the only way to see " +
+                        "native and framework messages on a head unit, where adb is " +
+                        "not available — app-freeze diagnoses come entirely from " +
+                        "here.\n\n" +
+                        "AAOS will not let apps read system-wide logs without root, " +
+                        "so other apps and PowerManager events are still not " +
+                        "included. Makes uploads noticeably larger; turn it off if " +
+                        "you are not troubleshooting.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -2467,6 +2598,118 @@ private fun DiagnosticsSettingsTab(
                 checked = uiState.logcatCaptureEnabled,
                 onCheckedChange = { viewModel.updateLogcatCaptureEnabled(it) },
                 modifier = Modifier.testTag("logcatCaptureToggle"),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Automatic compact EV contribution", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Off by default and separate from manual diagnostic upload. Opt-in is bound to compact schema v2, " +
+                        "the HTTPS server origin, and a fingerprint of the current upload token; changing either revokes consent and deletes retained contribution files until you opt in again. " +
+                        "Completed drives are queued as compact ZIPs and sent only after a real Park or ignition-off sample, on validated internet, " +
+                        "outside startup and with no active or reconnecting projection. Records use elapsed minute buckets; the manifest discloses only start/completion hour buckets. They include battery, distance, " +
+                        "forecast, coarse capacity, gear/ignition and EV configuration fields. It includes no destinations, coordinates, VIN, device identifiers, or general logs. " +
+                        "The upload label is a generic hash of the frozen vehicle class, never the mutable device label. No raw token is stored. " +
+                        "Turning this off deletes every retained contribution artifact but keeps learned calibration.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Consent: ${if (contributionStatus.consentValid) "valid" else contributionStatus.consentInvalidReason}; " +
+                        "retained=${contributionStatus.retainedCount}; last upload=${contributionStatus.lastUploadOutcome}; " +
+                        "evicted=${contributionStatus.evictedCount}; quarantined=${contributionStatus.quarantinedCount}; " +
+                        "upload stalled=${contributionStatus.uploadStalled}; delete=${contributionStatus.lastDeleteResult}",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("evContributionStatus"),
+                )
+                Button(onClick = viewModel::deletePendingEvContributions) {
+                    Text("Delete pending compact contributions")
+                }
+            }
+            Switch(
+                checked = uiState.evContributionConsent,
+                onCheckedChange = viewModel::updateEvContributionConsent,
+                modifier = Modifier.testTag("evContributionConsentToggle"),
+            )
+        }
+
+        // ── Log Upload (maintainer) ────────────────────────────────────
+        // OFF by default. Uploads recent diagnostic logs to the maintainer's
+        // own server. Only meant for the maintainer's own car + phones.
+        Row(
+            modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Upload Logs (maintainer)", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Off by default. When on, a floating Upload button appears on " +
+                        "the projection screen; tapping it zips recent logs and POSTs " +
+                        "them to your own server for analysis. Only enable on your own " +
+                        "devices — it never affects other users.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = uiState.logUploadEnabled,
+                onCheckedChange = { viewModel.updateLogUploadEnabled(it) },
+                modifier = Modifier.testTag("logUploadToggle"),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Simulate Ignition Cycle (maintainer)", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Off by default. When on, a floating power button appears on " +
+                        "the projection screen. Tapping it disconnects, drops the " +
+                        "Bluetooth advertisement, waits 45 seconds, then brings it " +
+                        "back.\n\n" +
+                        "It cannot switch off the head unit's Bluetooth radio, so " +
+                        "your phone's connection is never broken and it will not " +
+                        "re-dial on its own the way it does after a real ignition " +
+                        "cycle. Use it to test teardown and reconnection on the car " +
+                        "side; a real ignition cycle is still the only full test.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = uiState.simulateIgnitionButton,
+                onCheckedChange = { viewModel.updateSimulateIgnitionButton(it) },
+                modifier = Modifier.testTag("simulateIgnitionToggle"),
+            )
+        }
+
+        if (uiState.logUploadEnabled) {
+            LocalEchoTextField(
+                value = uiState.logUploadUrl,
+                onValueChange = { viewModel.updateLogUploadUrl(it) },
+                label = { Text("Upload URL") },
+                placeholder = { Text("https://oal-logs.example.com/upload") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 4.dp),
+            )
+            LocalEchoTextField(
+                value = uiState.logUploadToken,
+                onValueChange = { viewModel.updateLogUploadToken(it) },
+                label = { Text("Upload token") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 4.dp),
+            )
+            LocalEchoTextField(
+                value = uiState.logUploadDeviceLabel,
+                onValueChange = { viewModel.updateLogUploadDeviceLabel(it) },
+                label = { Text("Device label") },
+                placeholder = { Text("Blazer Car") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(0.7f).padding(vertical = 4.dp),
             )
         }
     }

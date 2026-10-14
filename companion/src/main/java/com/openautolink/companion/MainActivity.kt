@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import com.openautolink.companion.diagnostics.UploadCredentialStore
 import com.openautolink.companion.service.CompanionService
 import com.openautolink.companion.ui.MainScreen
 import com.openautolink.companion.ui.theme.OalCompanionTheme
@@ -39,6 +40,8 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
 
         val prefs = getSharedPreferences(CompanionPrefs.NAME, MODE_PRIVATE)
+        // Move any legacy token out of the backed-up settings file before use.
+        UploadCredentialStore.read(this, prefs)
         val autoStartMode = prefs.getInt(CompanionPrefs.AUTO_START_MODE, 0)
         if (autoStartMode == CompanionPrefs.AUTO_START_APP_OPEN && !CompanionService.isRunning.value) {
             startCompanionService()
@@ -146,6 +149,35 @@ object CompanionPrefs {
     // phones apart and remember a preferred default.
     const val PHONE_ID = "phone_id"             // stable UUID, generated on first launch
     const val PHONE_FRIENDLY_NAME = "phone_friendly_name"  // user-editable, defaults to Build.MODEL
+
+    // Maintainer-only diagnostic log upload. OFF by default. The user supplies
+    // their own endpoint URL + bearer token + device label; the in-app button
+    // and the notification action both zip recent logs and POST them. Never
+    // imposed on other users — everything is gated behind LOG_UPLOAD_ENABLED.
+    const val LOG_UPLOAD_ENABLED = "log_upload_enabled"
+    const val LOG_UPLOAD_URL = "log_upload_url"
+    const val LOG_UPLOAD_TOKEN = "log_upload_token"
+    const val LOG_UPLOAD_DEVICE_LABEL = "log_upload_device_label"
+    const val DEFAULT_LOG_UPLOAD_ENABLED = false
+
+    // Maintainer-only "always log" mode. When enabled, file logging is started
+    // automatically whenever the service comes up (boot, app open, auto-start,
+    // OS-restart) and the 10-minute no-connection idle timeout is skipped, so
+    // logging stays on continuously across drives/disconnects until the user
+    // turns it off. Unlike the transient fileLoggingActive switch (which is
+    // service-scoped, connection-gated, and not persisted), this flag IS
+    // persisted in SharedPreferences and survives restarts.
+    const val LOG_PERSIST_ENABLED = "log_persist_enabled"
+    const val DEFAULT_LOG_PERSIST_ENABLED = false
+
+    // Maintainer-only "verbose logcat capture" mode. OFF by default. When OFF,
+    // logcat capture is filtered to OAL/WiFi tags (`*:S`), which is compact but
+    // CANNOT see why Google's AA app (gearhead) drops a session. When ON, the
+    // capture is UNFILTERED (all tags, all processes) so gearhead's own teardown
+    // reason is recorded — used to diagnose the mid-drive freeze root cause. The
+    // log is larger, so this is a deliberate maintainer opt-in, not a default.
+    const val LOG_VERBOSE_CAPTURE = "log_verbose_capture"
+    const val DEFAULT_LOG_VERBOSE_CAPTURE = false
 
     /**
      * Returns the persistent phone UUID, generating one on first call.

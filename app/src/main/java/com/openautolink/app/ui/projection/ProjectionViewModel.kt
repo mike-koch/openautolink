@@ -19,9 +19,11 @@ import com.openautolink.app.audio.AudioStats
 import com.openautolink.app.data.AppPreferences
 import com.openautolink.app.data.KnownPhone
 import com.openautolink.app.data.KnownPhonesStore
+import com.openautolink.app.input.KeyRemapParser
 import com.openautolink.app.input.SteeringWheelController
 import com.openautolink.app.input.TouchForwarder
 import com.openautolink.app.input.TouchForwarderImpl
+import com.openautolink.app.input.TouchCoordinateSpace
 import com.openautolink.app.navigation.ManeuverState
 import com.openautolink.app.session.SessionManager
 import com.openautolink.app.session.SessionState
@@ -29,6 +31,8 @@ import com.openautolink.app.video.VideoStats
 import com.openautolink.app.diagnostics.OalLog
 import com.openautolink.app.diagnostics.DiagnosticLog
 import com.openautolink.app.diagnostics.FileLogWriter
+import com.openautolink.app.diagnostics.LogUploader
+import com.openautolink.app.diagnostics.UploadResult
 import com.openautolink.app.diagnostics.LogcatCapture
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -40,6 +44,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.async
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 data class ProjectionUiState(
@@ -63,9 +68,9 @@ data class ProjectionUiState(
     val videoScalingMode: String = AppPreferences.DEFAULT_VIDEO_SCALING_MODE,
     val aaPixelAspect: Int = -1,
     val aaDpi: Int = 160,
-    /** Density that was actually sent to the phone in the SDR.
-     *  0 until first session built. Surfaced in Stats overlay so the user
-     *  can see what auto-DPI picked vs. their manual slider value. */
+    /** Base density calculated from the saved resolution.
+     *  Native auto negotiation derives the actual density independently for
+     *  every advertised tier. 0 until the first session is built. */
     val effectiveDpi: Int = 0,
     val aaWidthMargin: Int = 0,
     val aaHeightMargin: Int = 0,
@@ -73,7 +78,26 @@ data class ProjectionUiState(
     val fileLoggingActive: Boolean = false,
     val fileLoggingPath: String? = null,
     val fileLoggingEnabled: Boolean = false,
+    val uploadEnabled: Boolean = false,
+    val uploadState: LogUploadState = LogUploadState.IDLE,
+    /**
+     * Non-zero while the session is retrying after a drop.
+     *
+     * The idle screen showed a bare "Disconnected", which reads as "gave up"
+     * when the app is in fact retrying every few seconds — exactly the state the
+     * car sits in after an ignition cycle while it waits for the phone.
+     */
+    val reconnectAttempt: Int = 0,
+    /** Shows the floating "simulate ignition cycle" button. Maintainer tool. */
+    val simulateIgnitionButton: Boolean = false,
+    /** Visibility of the user-configurable floating controls. */
+    val overlayStatsButton: Boolean = AppPreferences.DEFAULT_OVERLAY_STATS_BUTTON,
+    val overlayPhoneSwitchButton: Boolean = AppPreferences.DEFAULT_OVERLAY_PHONE_SWITCH_BUTTON,
+    val overlayReconnectButton: Boolean = AppPreferences.DEFAULT_OVERLAY_RECONNECT_BUTTON,
 )
+
+/** State of the maintainer log-upload action, drives the floating button color. */
+enum class LogUploadState { IDLE, UPLOADING, SUCCESS, ERROR }
 
 @OptIn(kotlinx.coroutines.FlowPreview::class)
 class ProjectionViewModel(application: Application) : AndroidViewModel(application) {
@@ -87,6 +111,545 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val connectivityManager = application.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val sessionManager = SessionManager.getInstance(viewModelScope, application, audioManager)
+    private val _carPlayState = MutableStateFlow(com.openautolink.app.carplay.CarPlayUiState())
+    val carPlayState = _carPlayState.asStateFlow()
+    val carPlayEnabled: StateFlow<Boolean> = preferences.carPlaySettings.map { it.enabled }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    private val carPlaySurface = MutableStateFlow<Surface?>(null)
+    private val _carPlayDisplay = MutableStateFlow(com.openautolink.carplaylab.media.CarPlayDisplayPreferences())
+    val carPlayDisplay = _carPlayDisplay.asStateFlow()
+    @Volatile private var usbCarPlayRuntime: com.openautolink.app.carplay.OalUsbCarPlayRuntime? = null
+    private var unifiedUsbManager: com.openautolink.app.transport.usb.UsbConnectionManager? = null
+    private val usbConsent = com.openautolink.app.carplay.UsbHotPlugConsent()
+    private val usbHandoff = com.openautolink.app.carplay.UsbProjectionHandoff { stage ->
+        OalLog.i(TAG, "USB handoff stage=${stage.name}")
+        DiagnosticLog.i("usb_handoff", "stage=${stage.name}")
+    }
+    val usbSwitchFailure = usbHandoff.failure
+    private val usbDispatchMutex = kotlinx.coroutines.sync.Mutex()
+    private val usbDispatchEpoch = java.util.concurrent.atomic.AtomicLong()
+
+    @Volatile private var carPlayRuntime: com.openautolink.app.carplay.OalCarPlayRuntime? = null
+    private val carPlayCoordinator = com.openautolink.app.carplay.CarPlayCoordinator(
+        sessionLeases = com.openautolink.app.carplay.CarPlaySessionLeases.forContext(application),
+        retireAndroidAuto = {
+            kotlinx.coroutines.runBlocking {
+                // Stop and await the advertiser BEFORE SessionManager clears its WPP owner.
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl.retireForCarPlay()
+                sessionManager.stop()
+            }
+            DiagnosticLog.i("carplay", "AA resource retirement acknowledged; CarPlay admission reserved")
+        },
+        onState = { state ->
+            val previousStatus = _carPlayState.value.status
+            _carPlayState.value = state
+            if (previousStatus != state.status) DiagnosticLog.i("carplay", state.status)
+        },
+    )
+
+    init {
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(1_000)
+                carPlayCoordinator.refreshTelemetry()
+            }
+        }
+    }
+
+    private val projectionLaunchPolicy = ProjectionLaunchPolicy()
+    private val _carPlayStartupGuidance = MutableStateFlow<String?>(null)
+    val carPlayStartupGuidance = _carPlayStartupGuidance.asStateFlow()
+
+    /** One automatic attempt per retained ViewModel, using disk-backed preferences, not UI seeds. */
+    fun startProjectionOnce() {
+        viewModelScope.launch {
+            val saved = preferences.carPlaySettings.first()
+            val aaNormalTransport = preferences.directTransport.first()
+            startUnifiedUsb()
+            val wirelessCarPlay = usbSwitchPolicy.wirelessCarPlay(saved.enabled, saved.connectionMode)
+            _carPlayAutomaticResolution.value = saved.usesWindowGeometry
+            val issue = if (wirelessCarPlay) saved.videoError() ?: carPlayStartupIssue(saved) else null
+            if (wirelessCarPlay && issue == null) _carPlayDisplay.value = saved.displayRequest()
+            val ignitionOff = com.openautolink.app.input.IgnitionMonitor.isOffOrLocked()
+            if (usbOverrideGeneration != null) return@launch
+            projectionLaunchPolicy.request(wirelessCarPlay, issue == null, ignitionOff,
+                connectAndroidAuto = { if (aaNormalTransport != AppPreferences.DIRECT_TRANSPORT_USB) connect() },
+                connectCarPlay = {
+                    _carPlayStartupGuidance.value = null
+                    carPlayCoordinator.connect(true, ::createCarPlayRuntime)
+                },
+                showSetup = { _carPlayStartupGuidance.value = issue ?: "CarPlay is paused while ignition is off. Retry when the car is ready." },
+            )
+        }
+    }
+
+    /** Wait for exact CarPlay retirement before handing the cable to AA or a new attempt. */
+    private suspend fun releaseCarPlayUsbOwner() {
+        if (!_carPlayState.value.selected) return
+        kotlinx.coroutines.withTimeout(15_000) {
+            kotlinx.coroutines.suspendCancellableCoroutine<Unit> { continuation ->
+                carPlayCoordinator.returnToAndroidAuto {
+                    if (continuation.isActive) continuation.resumeWith(Result.success(Unit))
+                }
+            }
+        }
+        carPlayRuntime = null
+        usbCarPlayRuntime = null
+        synchronized(connectLock) { hasConnected = false; connectInFlight = false }
+    }
+
+    private suspend fun stopUnifiedUsb() {
+        usbDispatchEpoch.incrementAndGet()
+        usbPolicyEpoch.incrementAndGet()
+        _usbHotPlugPrompt.value = null
+        unifiedUsbManager?.stop()
+        unifiedUsbManager = null
+        retireUsbProjection()
+        sessionManager.externalUsbTransport = false
+        usbHandoff.release()
+        usbSwitchPolicy.clearRetired()
+    }
+
+    private suspend fun restartUnifiedUsb() {
+        usbDispatchMutex.lock()
+        try {
+            usbHandoff.dismissFailure()
+            usbPolicyEpoch.incrementAndGet()
+            _usbHotPlugPrompt.value = null
+            retireUsbProjection()
+            unifiedUsbManager?.failedAdmission()
+            sessionManager.externalUsbTransport = false
+            usbHandoff.release()
+            usbSwitchPolicy.clearRetired()
+            _usbHotPlugPrompt.value = null
+            synchronized(connectLock) { hasConnected = false; connectInFlight = false }
+            restoreNormalProjection()
+            unifiedUsbManager?.retryCandidates()
+        } catch (failure: Exception) {
+            usbHandoff.failed()
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+        } finally { usbDispatchMutex.unlock() }
+        startUnifiedUsb()
+    }
+
+    /** Observe USB concurrently with normal AA/WPP; observation is not projection ownership. */
+    private suspend fun startUnifiedUsb() {
+        usbDispatchMutex.lock()
+        try {
+            if (unifiedUsbManager != null) return
+            val dispatchEpoch = usbDispatchEpoch.incrementAndGet()
+            val manager = com.openautolink.app.transport.usb.UsbConnectionManager(
+                context = getApplication(), scope = viewModelScope,
+                consent = usbConsent,
+                onCandidate = { generation, device ->
+                    viewModelScope.launch {
+                        val saved = preferences.carPlaySettings.first()
+                        if (dispatchEpoch != usbDispatchEpoch.get()) return@launch
+                        if (device.vendorId == 0x05ac && (!saved.enabled || saved.videoError() != null)) {
+                            unifiedUsbManager?.stay(generation)
+                            return@launch
+                        }
+                        if (unifiedUsbManager?.pendingDevice(generation) == null) return@launch
+                        val busy = usbSwitchPolicy.shouldPrompt(
+                            sessionManager.sessionState.value != SessionState.IDLE,
+                            synchronized(connectLock) { connectInFlight }, _carPlayState.value.selected)
+                        if (busy) _usbHotPlugPrompt.value = com.openautolink.app.carplay.UsbHotPlugPrompt(
+                            generation, if (device.vendorId == 0x05ac) "CarPlay" else "Android Auto")
+                        else acceptUsbHotPlug(generation, automatic = true)
+                    }
+                },
+                onCandidateDetached = { generation ->
+                    if (_usbHotPlugPrompt.value?.generation == generation) _usbHotPlugPrompt.value = null
+                },
+                onAdmissionEnded = { generation ->
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        finishUsbOverride(dispatchEpoch, generation)
+                    }
+                },
+                onTransportReady = { pipe ->
+                    val generation = usbOverrideGeneration
+                    val selectedManager = unifiedUsbManager
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        usbDispatchMutex.lock()
+                        try {
+                            if (dispatchEpoch != usbDispatchEpoch.get() || generation == null ||
+                                usbOverrideGeneration != generation || selectedManager?.ownsTransport(pipe, generation) != true ||
+                                !sessionManager.externalUsbTransport) {
+                                pipe.close()
+                                return@launch
+                            }
+                            doConnect(overrideIp = null, usbAdmission = true)
+                            if (!sessionManager.acceptUsbTransport(pipe)) {
+                                sessionManager.stop()
+                                selectedManager.failedAdmission(generation)
+                            } else usbAaStartedGeneration = generation
+                        } catch (_: Exception) {
+                            pipe.close()
+                            sessionManager.stop()
+                            if (generation != null) selectedManager?.failedAdmission(generation)
+                        } finally { usbDispatchMutex.unlock() }
+                    }
+                },
+                onTransportDetached = { pipe, retired -> sessionManager.detachUsbTransport(pipe, retired) },
+                onIphoneSelected = { device ->
+                    val selectedManager = unifiedUsbManager
+                    val generation = usbOverrideGeneration
+                    val transition = selectedManager?.iphoneReenumerationCallbacks(device)
+                        ?: Pair({ false }, { _: android.hardware.usb.UsbDevice -> false })
+                    val retired = selectedManager?.iphoneRetirementAcknowledgement(device) ?: {}
+                    val saved = kotlinx.coroutines.runBlocking { preferences.carPlaySettings.first() }
+                    if (!saved.enabled || usbOverrideGeneration == null) false else {
+                        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            usbDispatchMutex.lock()
+                            try {
+                                if (dispatchEpoch != usbDispatchEpoch.get() || generation == null || usbOverrideGeneration != generation ||
+                                    !preferences.carPlaySettings.first().enabled) {
+                                    retired()
+                                    return@launch
+                                }
+                                val accepted = carPlayCoordinator.connect(true) { report ->
+                                    try {
+                                        check(dispatchEpoch == usbDispatchEpoch.get() && usbOverrideGeneration != null)
+                                        createProjectionCarPlayRuntime(report, device, transition.first, transition.second, retired)
+                                    } catch (failure: Exception) { retired(); throw failure }
+                                }
+                                if (!accepted) retired()
+                            } finally { usbDispatchMutex.unlock() }
+                        }
+                        true
+                    }
+                },
+                onIphoneDetached = { _, retired ->
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        usbDispatchMutex.lock()
+                        try {
+                            if (dispatchEpoch == usbDispatchEpoch.get()) releaseCarPlayUsbOwner()
+                            retired()
+                        } finally { usbDispatchMutex.unlock() }
+                    }
+                },
+            )
+            unifiedUsbManager = manager
+            manager.start()
+        } finally { usbDispatchMutex.unlock() }
+    }
+
+    private val _usbHotPlugPrompt = MutableStateFlow<com.openautolink.app.carplay.UsbHotPlugPrompt?>(null)
+    val usbHotPlugPrompt: StateFlow<com.openautolink.app.carplay.UsbHotPlugPrompt?> = _usbHotPlugPrompt.asStateFlow()
+    private val usbSwitchPolicy = com.openautolink.app.carplay.UsbHotPlugSwitchPolicy()
+    private val usbOverrideGeneration: Long? get() = usbSwitchPolicy.generation
+    @Volatile private var usbAaStartedGeneration: Long? = null
+    private val usbPolicyEpoch = java.util.concurrent.atomic.AtomicLong()
+
+    fun stayOnCurrentProjection(generation: Long) {
+        unifiedUsbManager?.stay(generation)
+        if (_usbHotPlugPrompt.value?.generation == generation) _usbHotPlugPrompt.value = null
+    }
+
+    fun acceptUsbHotPlug(generation: Long) = acceptUsbHotPlug(generation, automatic = false)
+
+    private fun acceptUsbHotPlug(generation: Long, automatic: Boolean) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            usbDispatchMutex.lock()
+            try {
+                val manager = unifiedUsbManager ?: return@launch
+                var promptInstead = false
+                val previousGeneration = usbOverrideGeneration
+                val accepted = usbSwitchPolicy.accept(generation,
+                    resolve = {
+                        manager.pendingDevice(generation)?.let {
+                            if (it.vendorId == 0x05ac) com.openautolink.app.carplay.UsbHotPlugSwitchPolicy.Protocol.CARPLAY
+                            else com.openautolink.app.carplay.UsbHotPlugSwitchPolicy.Protocol.ANDROID_AUTO
+                        }
+                    },
+                    eligible = { protocol ->
+                        val saved = preferences.carPlaySettings.first()
+                        if (automatic && usbOverrideGeneration == null && manager.pendingDevice(generation) != null && usbSwitchPolicy.shouldPrompt(
+                                sessionManager.sessionState.value != SessionState.IDLE,
+                                synchronized(connectLock) { connectInFlight }, _carPlayState.value.selected)) {
+                            promptInstead = true
+                            _usbHotPlugPrompt.value = com.openautolink.app.carplay.UsbHotPlugPrompt(generation,
+                                if (protocol == com.openautolink.app.carplay.UsbHotPlugSwitchPolicy.Protocol.CARPLAY) "CarPlay" else "Android Auto")
+                        }
+                        !com.openautolink.app.input.IgnitionMonitor.isOffOrLocked() &&
+                            !promptInstead &&
+                            (protocol == com.openautolink.app.carplay.UsbHotPlugSwitchPolicy.Protocol.ANDROID_AUTO ||
+                                saved.enabled && saved.videoError() == null)
+                    },
+                    claimed = {
+                        // Revoke queued wireless starts BEFORE awaited teardown; never write a preference.
+                        usbHandoff.claim(generation)
+                        _carPlayStartupGuidance.value = null
+                        projectionLaunchPolicy.suppress()
+                        usbPolicyEpoch.incrementAndGet()
+                        usbAaStartedGeneration = null
+                        _usbHotPlugPrompt.value = null
+                    },
+                    retire = {
+                        retireUsbProjection()
+                        if (previousGeneration != null) manager.failedAdmission(previousGeneration)
+                        synchronized(connectLock) { hasConnected = false; connectInFlight = false }
+                    },
+                    admit = {
+                        sessionManager.externalUsbTransport = true
+                        manager.accept(generation).also { if (it) usbHandoff.admitted() }
+                    },
+                    cleared = {
+                        manager.failedAdmission(generation)
+                        manager.stay(generation)
+                        clearUsbOverrideState()
+                    },
+                    restore = { restoreNormalProjection() },
+                    replaceCurrent = !automatic,
+                )
+                if (!accepted && !promptInstead && usbOverrideGeneration == null) stayOnCurrentProjection(generation)
+            } catch (failure: Exception) {
+                // Failed retirement retains the transient generation and blocks every successor.
+                usbHandoff.failed()
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+            } finally { usbDispatchMutex.unlock() }
+        }
+    }
+
+    private fun clearUsbOverrideState() {
+        usbHandoff.release()
+        _carPlayStartupGuidance.value = null
+        usbAaStartedGeneration = null
+        sessionManager.externalUsbTransport = false
+        usbPolicyEpoch.incrementAndGet()
+        synchronized(connectLock) { hasConnected = false; connectInFlight = false }
+    }
+
+    private suspend fun finishUsbOverride(dispatchEpoch: Long, generation: Long) {
+        usbDispatchMutex.lock()
+        try {
+            if (dispatchEpoch != usbDispatchEpoch.get()) return
+            usbSwitchPolicy.finish(generation,
+                retire = { retireUsbProjection() },
+                cleared = { clearUsbOverrideState() },
+                restore = { restoreNormalProjection() })
+        } catch (failure: Exception) {
+            usbHandoff.failed()
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+        } finally { usbDispatchMutex.unlock() }
+    }
+
+    private suspend fun retireUsbProjection() = usbHandoff.retire(
+        releaseCarPlay = { if (_carPlayState.value.selected) releaseCarPlayUsbOwner() },
+        stopAndroidAuto = { sessionManager.stop() },
+    )
+
+    fun retryUsbSwitch() {
+        projectionLaunchPolicy.suppress()
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) { restartUnifiedUsb() }
+    }
+    fun dismissUsbSwitchFailure() = usbHandoff.dismissFailure()
+
+    private suspend fun restoreNormalProjection() {
+        _carPlayStartupGuidance.value = null
+        val saved = preferences.carPlaySettings.first()
+        if (com.openautolink.app.input.IgnitionMonitor.isOffOrLocked()) return
+        // Wired CarPlay enablement never suppresses normal Android Auto WPP / GM phone priority.
+        if (usbSwitchPolicy.wirelessCarPlay(saved.enabled, saved.connectionMode)) {
+            if (prepareCarPlayStart(saved)) carPlayCoordinator.connect(true, ::createCarPlayRuntime)
+        } else if (preferences.directTransport.first() != AppPreferences.DIRECT_TRANSPORT_USB) connect()
+    }
+
+    /** Retry is explicit; preference collection and recomposition never spin a retry loop. */
+    fun connectCarPlay() = reconnectCarPlay()
+
+    @Suppress("MissingPermission")
+    private suspend fun carPlayStartupIssue(saved: com.openautolink.app.data.CarPlaySettings): String? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val required = listOf(android.Manifest.permission.BLUETOOTH_CONNECT, android.Manifest.permission.BLUETOOTH_SCAN)
+            if (required.any { app.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED })
+                return@withContext "Allow Bluetooth access to start CarPlay."
+            try {
+                val adapter = app.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
+                if (adapter?.isEnabled != true) return@withContext "Turn on Bluetooth, then retry CarPlay."
+                val phones = adapter.bondedDevices.map { com.openautolink.app.data.CarPlayPairedPhone(it.address, "") }
+                // Runtime installs/validates bundled identity and validates persisted trust. No probe starts it here.
+                val action = com.openautolink.app.data.CarPlaySettingsPolicy.requiredAction(saved, phones,
+                    identityReady = true,
+                    passwordSaved = com.openautolink.carplaylab.SavedWifiPassword(app).load().isNotEmpty())
+                if (action.startsWith("Ready for") || action.startsWith("AP connection requires")) null else action
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                "Check CarPlay connection setup and Bluetooth access, then retry."
+            }
+        }
+    private fun createCarPlayRuntime(report: (String) -> Unit): com.openautolink.app.carplay.CarPlayRuntime =
+        createProjectionCarPlayRuntime(report, null)
+
+    private fun createProjectionCarPlayRuntime(
+        report: (String) -> Unit, usbDevice: android.hardware.usb.UsbDevice?,
+        beginTransition: () -> Boolean = { false },
+        acceptReplacement: (android.hardware.usb.UsbDevice) -> Boolean = { false },
+        retired: () -> Unit = {},
+    ): com.openautolink.app.carplay.CarPlayRuntime =
+        kotlinx.coroutines.runBlocking {
+            val saved = preferences.carPlaySettings.first()
+            check(saved.enabled) { "CarPlay disabled before bootstrap" }
+            check(!com.openautolink.app.input.IgnitionMonitor.isOffOrLocked()) { "Ignition off before bootstrap" }
+            val surface = kotlinx.coroutines.withTimeout(5_000) {
+                carPlaySurface.first { it?.isValid == true }!!
+            }
+            val savedDisplayMode = preferences.displayMode.first()
+            val viewport = if (saved.autoScale || saved.autoResolution || saved.windowDetail || saved.hasSafeCalibration) {
+                // A display-mode switch can reuse the Surface while its measured bounds are pending.
+                // Do not use a fullscreen receipt for a system-UI-visible receiver (or vice versa).
+                kotlinx.coroutines.withTimeoutOrNull(1_500) {
+                    carPlayViewport.first { it?.displayMode == savedDisplayMode }?.input
+                } ?: com.openautolink.carplaylab.media.CarPlayAutoScalePolicy.Input(
+                    0, 0, 0, 0, Double.NaN, Double.NaN, 0)
+            } else null
+            val display = saved.qualifiedDisplay(viewport)
+            val video = checkNotNull(display.qualifiedVideoSelection)
+            report("CarPlay video · ${video.width} × ${video.height} · ${video.fps} maximum FPS · " +
+                "${video.selectionReason} · H.264${if (video.hevcOffered) " + qualified HEVC" else ""}")
+            val size = display.physicalSize
+            val scaleBasis = when (size.basis) {
+                com.openautolink.carplaylab.media.CarPlayAutoScalePolicy.Basis.MANUAL -> "manual"
+                com.openautolink.carplaylab.media.CarPlayAutoScalePolicy.Basis.HARDWARE_ESTIMATE -> "hardware estimate"
+                com.openautolink.carplaylab.media.CarPlayAutoScalePolicy.Basis.CALIBRATION_NEEDED -> "calibration needed"
+            }
+            DiagnosticLog.i("carplay", "CarPlay scale: $scaleBasis widthMm=${size.widthMm} heightMm=${size.heightMm}; next-session snapshot")
+            report("CarPlay scale · $scaleBasis · ${size.widthMm} × ${size.heightMm} mm")
+            if (usbDevice != null) {
+                check(usbOverrideGeneration != null) { "Transient USB selection retired" }
+                val runtime = com.openautolink.app.carplay.OalUsbCarPlayRuntime(getApplication(), usbDevice, display, surface, report,
+                    onDisplayQualified = { _carPlayDisplay.value = it },
+                    onReenumerationStarted = beginTransition, onReplacementAccepted = acceptReplacement)
+                // The captured valid surface qualified this session's geometry only. The
+                // coordinator installs the latest presentation after factory completion.
+                runtime.detachSurface(surface)
+                usbCarPlayRuntime = runtime
+                object : com.openautolink.app.carplay.CarPlayRuntime by runtime {
+                    override fun close() { runtime.close(); retired() }
+                }
+            } else {
+                val config = com.openautolink.app.data.CarPlaySettingsPolicy.runtimeConfig(saved, display)
+                check(saved.connectionMode == "wireless" && usbOverrideGeneration == null) { "Wireless CarPlay not opted in" }
+                com.openautolink.app.carplay.OalCarPlayRuntime(getApplication(), config, surface, report,
+                    onDisplayQualified = { _carPlayDisplay.value = it })
+                    .also { runtime -> runtime.detachSurface(surface); carPlayRuntime = runtime }
+            }
+        }
+    fun reconnectCarPlay() {
+        projectionLaunchPolicy.suppress()
+        viewModelScope.launch {
+            val saved = preferences.carPlaySettings.first()
+            if (!saved.enabled) return@launch
+            if (saved.connectionMode == "usb") {
+                restartUnifiedUsb()
+                return@launch
+            }
+            usbDispatchMutex.lock()
+            try {
+                if (usbOverrideGeneration != null || !prepareCarPlayStart(saved)) return@launch
+                if (_carPlayState.value.selected) carPlayCoordinator.reconnect(true, ::createCarPlayRuntime)
+                else carPlayCoordinator.connect(true, ::createCarPlayRuntime)
+            } finally { usbDispatchMutex.unlock() }
+        }
+    }
+
+    private suspend fun prepareCarPlayStart(saved: com.openautolink.app.data.CarPlaySettings): Boolean {
+        _carPlayAutomaticResolution.value = saved.usesWindowGeometry
+        val issue = saved.videoError() ?: carPlayStartupIssue(saved)
+        if (issue == null) _carPlayDisplay.value = saved.displayRequest()
+        val off = com.openautolink.app.input.IgnitionMonitor.isOffOrLocked()
+        _carPlayStartupGuidance.value = issue ?: if (off) "CarPlay is paused while ignition is off. Retry when the car is ready." else null
+        return issue == null && !off
+    }
+
+    /** Called only AFTER awaited commit success. Read DataStore, never a captured selected/enabled UI seed. */
+    fun reconnectAfterSettingsSave(reconnectAndroidAuto: () -> Unit) {
+        projectionLaunchPolicy.suppress()
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            usbDispatchMutex.lock()
+            try {
+                usbPolicyEpoch.incrementAndGet()
+                retireUsbProjection()
+                unifiedUsbManager?.failedAdmission()
+                usbHandoff.release()
+                usbSwitchPolicy.clearRetired()
+                sessionManager.externalUsbTransport = false
+                synchronized(connectLock) { hasConnected = false; connectInFlight = false }
+                val saved = preferences.carPlaySettings.first()
+                if (usbSwitchPolicy.wirelessCarPlay(saved.enabled, saved.connectionMode)) {
+                    if (prepareCarPlayStart(saved)) carPlayCoordinator.connect(true, ::createCarPlayRuntime)
+                } else {
+                    _carPlayStartupGuidance.value = null
+                    if (preferences.directTransport.first() != AppPreferences.DIRECT_TRANSPORT_USB) reconnectAndroidAuto()
+                }
+                unifiedUsbManager?.retryCandidates()
+            } finally { usbDispatchMutex.unlock() }
+            startUnifiedUsb()
+        }
+    }
+    fun stopCarPlay() { carPlayCoordinator.stop() }
+    fun dismissCarPlayFailure() { carPlayCoordinator.dismissFailure() }
+    fun returnToAndroidAuto() {
+        carPlayCoordinator.returnToAndroidAuto {
+            viewModelScope.launch {
+                carPlayRuntime = null
+                synchronized(connectLock) { hasConnected = false; connectInFlight = false }
+                connect()
+            }
+        }
+    }
+    // One atomic mode-qualified receipt; never pair a new mode with an old viewport input.
+    private data class CarPlayViewportReceipt(
+        val displayMode: String,
+        val input: com.openautolink.carplaylab.media.CarPlayAutoScalePolicy.Input,
+    )
+    private val carPlayViewport = kotlinx.coroutines.flow.MutableStateFlow<CarPlayViewportReceipt?>(null)
+    private val _carPlayAutomaticResolution = MutableStateFlow(false)
+    val carPlayAutomaticResolution = _carPlayAutomaticResolution.asStateFlow()
+
+    /** Parent SurfaceChanged callback supplies the measured viewport and its owning Display.
+     * Resize only updates the NEXT receiver snapshot; no active protocol/decoder renegotiation.
+     */
+    @Suppress("DEPRECATION")
+    fun onCarPlayViewportChanged(width: Int, height: Int, display: android.view.Display?, displayMode: String? = null) {
+        if (displayMode == null || width <= 0 || height <= 0) {
+            carPlayViewport.value = null
+            return
+        }
+        val metrics = android.util.DisplayMetrics()
+        val detected = runCatching {
+            check(display != null && display.isValid)
+            display.getRealMetrics(metrics)
+        }.isSuccess
+        carPlayViewport.value = CarPlayViewportReceipt(displayMode,
+            com.openautolink.carplaylab.media.CarPlayAutoScalePolicy.Input(
+                width, height, if (detected) metrics.widthPixels else 0,
+                if (detected) metrics.heightPixels else 0,
+                if (detected) metrics.xdpi.toDouble() else Double.NaN,
+                if (detected) metrics.ydpi.toDouble() else Double.NaN,
+                if (detected) metrics.densityDpi else 0,
+            ),
+        )
+    }
+    fun onCarPlaySurfaceAvailable(surface: Surface) {
+        carPlaySurface.value = surface
+        carPlayCoordinator.attachSurface(surface)
+    }
+    fun onCarPlaySurfaceDestroyed(surface: Surface) {
+        if (carPlaySurface.value !== surface) return
+        carPlaySurface.value = null
+        carPlayViewport.value = null
+        carPlayCoordinator.detachSurface(surface)
+    }
+    fun onCarPlayTouch(event: MotionEvent, width: Int, height: Int) {
+        val pointers = (0 until event.pointerCount).map { index ->
+            com.openautolink.app.carplay.CarPlayPointer(event.getPointerId(index), event.getX(index), event.getY(index))
+        }
+        carPlayRuntime?.touch(event.actionMasked, event.actionIndex, pointers, width, height)
+        usbCarPlayRuntime?.touch(event.actionMasked, event.actionIndex, pointers, width, height)
+    }
     @Volatile private var selectedNetworkInterfaceName: String = ""
     @Volatile private var lastTransportNetworkEventAt: Long = 0L
     private val trackedTransportNetworks = mutableSetOf<Long>()
@@ -133,6 +696,8 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     private val _phoneName = MutableStateFlow<String?>(null)
     private val _videoStats = MutableStateFlow(VideoStats())
     private val _audioStats = MutableStateFlow(AudioStats())
+    private var videoStatsJob: Job? = null
+    private var audioStatsJob: Job? = null
     private val _showStats = MutableStateFlow(false)
     private val _showPhoneChooser = MutableStateFlow(false)
     /**
@@ -140,6 +705,28 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      * directed warm-cache loop has been trying without success long enough
      * that the user should verify their setup. Cleared on next select / dismiss.
      */
+    /** Current AA transport; CarPlay preferences never alter this selection. */
+    val directTransport = preferences.directTransport
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences.DEFAULT_DIRECT_TRANSPORT)
+
+    /**
+     * Companion IP of the phone connected over Bluetooth, or null when that does
+     * not apply (any transport other than WPP, or no handshake yet).
+     *
+     * Only that phone can start Android Auto, so the picker marks it rather than
+     * presenting every online phone as equally usable.
+     */
+    val bluetoothPhoneHost: StateFlow<String?> = preferences.directTransport
+        .map { transport ->
+            if (transport == AppPreferences.DIRECT_TRANSPORT_WPP) {
+                com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                    .activePhoneCompanionIp
+            } else {
+                null
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     private val _carHotspotChooserMessage = MutableStateFlow<String?>(null)
     val carHotspotChooserMessage: StateFlow<String?> = _carHotspotChooserMessage.asStateFlow()
     private val _fileLoggingActive = MutableStateFlow(false)
@@ -147,8 +734,16 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     private var fileLogWriter: FileLogWriter? = null
     private var logcatCapture: LogcatCapture? = null
 
+    // Maintainer log-upload action state (drives the floating Upload button color).
+    private val _uploadState = MutableStateFlow(LogUploadState.IDLE)
+
     // Pending surface — stored when surfaceCreated fires before decoder exists.
     // Attached to decoder on session start or when decoder becomes available.
+    /** Rate-limit for the "no codec dimensions, dropping touch" warning. */
+    private var lastNoTouchSizeWarnAt = 0L
+    /** Rate-limit the positive touch-space mapping marker in uploaded logs. */
+    private var lastTouchMappingLogAt = 0L
+
     private var pendingSurface: Surface? = null
     private var pendingSurfaceWidth: Int = 0
     private var pendingSurfaceHeight: Int = 0
@@ -205,6 +800,13 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         _fileLoggingActive,
         _fileLoggingPath,
         preferences.fileLoggingEnabled,
+        preferences.logUploadEnabled,
+        _uploadState,
+        preferences.simulateIgnitionButton,
+        sessionManager.reconnectAttempt,
+        preferences.overlayStatsButton,
+        preferences.overlayPhoneSwitchButton,
+        preferences.overlayReconnectButton,
     ) { values ->
         ProjectionUiState(
             sessionState = values[0] as SessionState,
@@ -234,6 +836,13 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             fileLoggingActive = values[24] as Boolean,
             fileLoggingPath = values[25] as? String,
             fileLoggingEnabled = values[26] as Boolean,
+            uploadEnabled = values[27] as Boolean,
+            uploadState = values[28] as LogUploadState,
+            simulateIgnitionButton = values[29] as Boolean,
+            reconnectAttempt = values[30] as Int,
+            overlayStatsButton = values[31] as Boolean,
+            overlayPhoneSwitchButton = values[32] as Boolean,
+            overlayReconnectButton = values[33] as Boolean,
         )
     }.stateIn(
         viewModelScope,
@@ -241,35 +850,112 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         ProjectionUiState()
     )
 
+    // Guards file-logging start/stop. Declared HERE (before the init blocks) and
+    // eagerly initialized — NOT `by lazy` — because the always-log collector in
+    // init { } can touch it synchronously during construction (DataStore emits
+    // its cached value immediately), which raced the lazy delegate's own
+    // initialization and NPE'd in the ViewModel constructor on the main thread
+    // (launch-time crash, issue #44). Eager + early declaration removes the race.
+    private val fileLogToggleLock = Any()
+
     init {
         registerTransportNetworkCallback()
+        viewModelScope.launch {
+            com.openautolink.app.input.IgnitionMonitor.ignitionState.collect {
+                if (com.openautolink.app.input.IgnitionMonitor.isOffOrLocked()) carPlayCoordinator.stop()
+            }
+        }
+        viewModelScope.launch {
+            preferences.carPlaySettings.map { it.enabled }.distinctUntilChanged().collect { enabled ->
+                if (!enabled && _carPlayState.value.selected) {
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        usbDispatchMutex.lock()
+                        try {
+                            releaseCarPlayUsbOwner()
+                            if (usbOverrideGeneration == null) restoreNormalProjection()
+                        } finally { usbDispatchMutex.unlock() }
+                    }
+                }
+            }
+        }
+
+        // Key remaps belong to this process-scoped input controller, not to an
+        // individual AA protocol session. Keep it bound to DataStore so an
+        // assignment replaces the live map immediately; Save & Reconnect only
+        // restarts the AA protocol session and does not recreate this ViewModel.
+        viewModelScope.launch {
+            preferences.keyRemap.distinctUntilChanged()
+                .collect { serialized ->
+                    val map = KeyRemapParser.parse(serialized)
+                    steeringWheelController.customKeyMap = map
+                    OalLog.i(
+                        "input",
+                        "Applied custom key map update: count=${map.size} mappings=$map",
+                    )
+                }
+        }
+
+        // Attach the surface as soon as a decoder exists, in addition to the
+        // state-change path below. Either one alone can miss: the state observer
+        // needs a transition it may not see, and onSurfaceAvailable silently does
+        // nothing when the decoder has not been created yet.
+        // Hop to the ViewModel scope: the decoder is created on whichever thread
+        // starts the session, and surface attach must not run there.
+        sessionManager.onDecoderCreated = {
+            viewModelScope.launch {
+                attachPendingSurface()
+                bindCurrentStatsCollectors()
+            }
+        }
 
         // Collect video and audio stats when streaming
         viewModelScope.launch {
             sessionManager.sessionState.collect { state ->
+                val usbGeneration = usbAaStartedGeneration
+                if (state == SessionState.IDLE && usbGeneration != null) {
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        usbDispatchMutex.lock()
+                        try {
+                            if (usbOverrideGeneration == usbGeneration && usbAaStartedGeneration == usbGeneration) {
+                                sessionManager.stop()
+                                unifiedUsbManager?.failedAdmission(usbGeneration)
+                            }
+                        } finally { usbDispatchMutex.unlock() }
+                    }
+                }
                 // Attach pending surface when decoder becomes available
                 if (state == SessionState.CONNECTED ||
                     state == SessionState.STREAMING) {
                     attachPendingSurface()
                 }
                 if (state == SessionState.STREAMING) {
-                    sessionManager.videoStats?.let { statsFlow ->
-                        launch {
-                            statsFlow.collect { stats ->
-                                _videoStats.value = stats
-                            }
-                        }
-                    }
-                    sessionManager.audioStats?.let { statsFlow ->
-                        launch {
-                            statsFlow.collect { stats ->
-                                _audioStats.value = stats
-                            }
-                        }
-                    }
+                    bindCurrentStatsCollectors()
                 }
             }
         }
+    }
+
+    /** Bind the overlay to the current decoder/player, never a retired one. */
+    private fun bindCurrentStatsCollectors() {
+        videoStatsJob?.cancel()
+        audioStatsJob?.cancel()
+        _videoStats.value = VideoStats()
+        _audioStats.value = AudioStats()
+        sessionManager.videoStats?.let { statsFlow ->
+            videoStatsJob = viewModelScope.launch {
+                statsFlow.collect { stats -> _videoStats.value = stats }
+            }
+        }
+        sessionManager.audioStats?.let { statsFlow ->
+            audioStatsJob = viewModelScope.launch {
+                statsFlow.collect { stats -> _audioStats.value = stats }
+            }
+        }
+        DiagnosticLog.i(
+            "video",
+            "Stats collectors rebound: video=${sessionManager.videoStats != null} " +
+                "audio=${sessionManager.audioStats != null}",
+        )
     }
 
     @Volatile private var hasConnected = false
@@ -310,6 +996,17 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      */
     private val IDLE_SWEEP_INTERVAL_MS = 15_000L
     /**
+     * Shorter sweep interval used briefly after a resolve failure (45s
+     * give-up). Collapses the worst-case "phone joined the AP right after
+     * we gave up" recovery time from ~15s to ~3s. Returns to the regular
+     * cadence after [FAST_SWEEP_WINDOW_MS].
+     */
+    private val FAST_IDLE_SWEEP_INTERVAL_MS = 3_000L
+    /** How long after a resolve failure we run the faster sweep cadence. */
+    private val FAST_SWEEP_WINDOW_MS = 90_000L
+    /** elapsedRealtime stamp of the last resolve failure, or 0 if none. */
+    @Volatile private var lastResolveFailureMs: Long = 0L
+    /**
      * Wake-gap threshold above which the in-memory active phone pick is
      * cleared so the persisted default phone re-wins. Anything past this is
      * presumed to be a "new visit to the car": mid-drive WiFi blips and brief
@@ -339,10 +1036,19 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      * like the head unit actually suspended should.
      */
     private val WAKE_AUTO_RECONNECT_MIN_GAP_MS = 3_000L
+
+    /**
+     * Cooldown held after a successful [doConnect] before [connectInFlight]
+     * is released. sessionState transitions from IDLE → CONNECTING are not
+     * always synchronous with start(); without this guard, the auto-reconnect
+     * collector can fire a second [connect] mid-handshake and abort the
+     * in-flight aasdk session with `AASDK Error 30` (OPERATION_ABORTED).
+     */
+    private val CONNECT_SETTLE_MS = 2_000L
     private val connectLock = Any()
 
     fun connect() {
-        connect(overrideIp = null)
+        connect(overrideIp = null, wppRearmSource = null)
     }
 
     /**
@@ -351,6 +1057,23 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      * by-value here so a concurrent caller can't race on a shared field.
      */
     fun connect(overrideIp: String?) {
+        connect(overrideIp = overrideIp, wppRearmSource = null)
+    }
+
+    private fun connectForWppRearm(source: String) {
+        connect(overrideIp = null, wppRearmSource = source)
+    }
+
+    private fun connect(overrideIp: String?, wppRearmSource: String?) {
+        if (usbOverrideGeneration != null) return
+        val policyEpoch = usbPolicyEpoch.get()
+        if (com.openautolink.app.carplay.CarPlayOwnership.process.blocksAndroidAuto) return
+        fun logWppRearmRejected(reason: String) {
+            wppRearmSource?.let { source ->
+                OalLog.i(TAG, "WPP rearm rejected: source=$source reason=$reason")
+            }
+        }
+
         // Open the chooser instead of auto-connecting when:
         //   - "Always ask" is on (Behavior 2), OR
         //   - No default phone is set yet (first-run or after Forget — the
@@ -366,24 +1089,62 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         // default. DataStore's Flow guarantees the first emission carries
         // the persisted value, so awaiting it here is correct and cheap.
         if (overrideIp == null) {
+            // Suppress auto-connect when ignition is known to be OFF/LOCK.
+            // AAOS dispatches a "ghost wake" (onCreate → onPause → onStop)
+            // ~2 minutes after ignition off; without this gate we burn the
+            // full 45s "no IPv4 interface — awaiting WiFi" timeout into a
+            // dead AP. Null state == unknown == don't block (covers genuine
+            // cold starts before the Car API has reported a value).
+            if (com.openautolink.app.input.IgnitionMonitor.isOffOrLocked()) {
+                OalLog.i(
+                    TAG,
+                    "Auto-connect suppressed — ignition state = ${com.openautolink.app.input.IgnitionMonitor.ignitionState.value} " +
+                        "(off ${com.openautolink.app.input.IgnitionMonitor.msSinceIgnitionOff()}ms ago)",
+                )
+                logWppRearmRejected("ignition-off")
+                return
+            }
             // Acquire the in-flight slot synchronously before suspending so
             // concurrent connect() callers don't all race past the gate.
             synchronized(connectLock) {
                 if (hasConnected && sessionManager.sessionState.value != SessionState.IDLE) {
                     sessionManager.ensureClusterAlive()
+                    logWppRearmRejected("session-not-idle")
                     return
                 }
                 if (connectInFlight) {
                     OalLog.d(TAG, "connect() ignored — another connect coroutine is already in flight")
+                    logWppRearmRejected("connect-in-flight")
                     return
                 }
                 connectInFlight = true
                 hasConnected = true
             }
-            viewModelScope.launch {
+            // IO: this block reaches SessionManager.start(), which does a
+            // runBlocking DataStore read and brings up the whole session. On
+            // Dispatchers.Main that is a UI-thread stall waiting on disk.
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                var settle = false
                 try {
                     val mode = preferences.connectionMode.first()
-                    if (mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
+                    // Both USB and WPP own their own connection path — neither
+                    // needs the phone chooser, because there is no discovery step
+                    // to disambiguate.
+                    val transport = preferences.directTransport.first()
+                    if (wppRearmSource != null &&
+                        transport != AppPreferences.DIRECT_TRANSPORT_WPP
+                    ) {
+                        OalLog.i(TAG, "WPP rearm rejected: source=$wppRearmSource " +
+                            "reason=transport-changed current=$transport")
+                        return@launch
+                    }
+                    if (transport == AppPreferences.DIRECT_TRANSPORT_USB) {
+                        startUnifiedUsb()
+                        return@launch
+                    }
+                    val usbMode = transport == AppPreferences.DIRECT_TRANSPORT_USB ||
+                        transport == AppPreferences.DIRECT_TRANSPORT_WPP
+                    if (!usbMode && mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
                         val defaultId = preferences.defaultPhoneId.first()
                         val askMode = preferences.alwaysAskPhone.first()
                         val noDefault = defaultId.isBlank()
@@ -399,10 +1160,21 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                             return@launch
                         }
                     }
-                    doConnect(overrideIp = null)
+                    doConnect(overrideIp = null, wppRearmSource = wppRearmSource, policyEpoch = policyEpoch)
+                    settle = true
                 } catch (e: Exception) {
+                    wppRearmSource?.let { source ->
+                        OalLog.e(TAG, "WPP rearm outcome: source=$source " +
+                            "ownerInstalled=false error=${e.message}")
+                    }
                     OalLog.e(TAG, "connect() failed: ${e.message}")
                 } finally {
+                    // Hold the in-flight slot briefly so sessionState has
+                    // time to transition out of IDLE — otherwise a second
+                    // auto-reconnect edge (mDNS resolved + sweep result)
+                    // can race past the state guard mid-handshake and tear
+                    // down the in-flight session with AASDK Error 30.
+                    if (settle) kotlinx.coroutines.delay(CONNECT_SETTLE_MS)
                     connectInFlight = false
                 }
             }
@@ -424,11 +1196,14 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             hasConnected = true
         }
         viewModelScope.launch {
+            var settle = false
             try {
-                doConnect(overrideIp)
+                doConnect(overrideIp, policyEpoch = policyEpoch)
+                settle = true
             } catch (e: Exception) {
                 OalLog.e(TAG, "connect() failed: ${e.message}")
             } finally {
+                if (settle) kotlinx.coroutines.delay(CONNECT_SETTLE_MS)
                 connectInFlight = false
             }
         }
@@ -439,14 +1214,38 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      * chooser-open gate has been cleared. Reads all remaining settings and
      * hands off to SessionManager.start.
      */
-    private suspend fun doConnect(overrideIp: String?) {
+    private suspend fun doConnect(
+        overrideIp: String?,
+        wppRearmSource: String? = null,
+        usbAdmission: Boolean = false,
+        policyEpoch: Long = usbPolicyEpoch.get(),
+    ) {
+            if (policyEpoch != usbPolicyEpoch.get() || (!usbAdmission && usbOverrideGeneration != null)) return
             val codec = preferences.videoCodec.first()
+            val seedIdrThresholds = preferences.seedIdrThresholds.first()
             val micSrc = preferences.micSource.first()
-            val callAudioViaCar = preferences.callAudioViaCar.first()
             val scalingMode = preferences.videoScalingMode.first()
             val hotspotSsid = preferences.hotspotSsid.first()
             val hotspotPassword = preferences.hotspotPassword.first()
-            val directTransport = preferences.directTransport.first()
+            val directTransport = if (usbAdmission) AppPreferences.DIRECT_TRANSPORT_USB else preferences.directTransport.first()
+            val wppInterfaceName = preferences.wppApInterface.first()
+            if (directTransport == AppPreferences.DIRECT_TRANSPORT_WPP) {
+                phoneDiscovery.setInterfaceConstraint(wppInterfaceName)
+            } else {
+                phoneDiscovery.setInterfaceConstraint(null)
+            }
+            wppRearmSource?.let {
+                val rejection = WppWakeReconnectPolicy.preStartRejection(
+                    wppSelectedNow = directTransport == AppPreferences.DIRECT_TRANSPORT_WPP,
+                    ignitionOff = com.openautolink.app.input.IgnitionMonitor.isOffOrLocked(),
+                    sessionIdle = sessionManager.sessionState.value == SessionState.IDLE,
+                    currentWppOwnerPresent = sessionManager.hasCurrentWppOwner(),
+                )
+                if (rejection != null) {
+                    OalLog.i(TAG, "WPP rearm rejected: source=$wppRearmSource reason=$rejection")
+                    return
+                }
+            }
             val videoAutoNeg = preferences.videoAutoNegotiate.first()
             val aaRes = preferences.aaResolution.first()
             val aaDpi = preferences.aaDpi.first()
@@ -460,31 +1259,18 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             val aaDecAddDepth = preferences.aaDecoderAdditionalDepth.first()
             val aaAutoM = preferences.aaAutoMargins.first()
             val videoFps = preferences.videoFps.first()
+            val galVersion = preferences.galVersion.first()
             val driveSide = preferences.driveSide.first()
             val hideClock = preferences.hideAaClock.first()
             val hideSignal = preferences.hidePhoneSignal.first()
             val hideBattery = preferences.hideBatteryLevel.first()
+            val gpsForwarding = preferences.gpsForwarding.first()
 
             // Safe area insets
             val saTop = preferences.safeAreaTop.first()
             val saBottom = preferences.safeAreaBottom.first()
             val saLeft = preferences.safeAreaLeft.first()
             val saRight = preferences.safeAreaRight.first()
-
-            // Load key remap from preferences
-            val keyRemapJson = preferences.keyRemap.first()
-            if (keyRemapJson.isNotBlank()) {
-                try {
-                    val map = mutableMapOf<Int, Int>()
-                    val json = org.json.JSONObject(keyRemapJson)
-                    for (key in json.keys()) {
-                        map[key.toInt()] = json.getInt(key)
-                    }
-                    steeringWheelController.customKeyMap = map
-                } catch (_: Exception) {
-                    steeringWheelController.customKeyMap = emptyMap()
-                }
-            }
 
             // Load volume offsets
             val volMedia = preferences.volumeOffsetMedia.first()
@@ -503,7 +1289,17 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             //      briefly before giving up.
             //   3. Fall back to the persistent manual-IP setting.
             val mode = preferences.connectionMode.first()
-            val carHotspotPhone = if (overrideIp == null && mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
+            // USB and WPP both short-circuit wireless resolution entirely: no
+            // mDNS grace, no UDP broadcast, no /24 sweep.
+            //   USB — the phone is on the cable and UsbConnectionManager owns it.
+            //   WPP — the phone connects INBOUND to our advertised {ip, port}
+            //         after the Bluetooth handshake, so there is nothing to
+            //         discover and sweeping would just burn 20s before the
+            //         listener is even bound.
+            val skipWirelessResolve = directTransport == AppPreferences.DIRECT_TRANSPORT_USB ||
+                directTransport == AppPreferences.DIRECT_TRANSPORT_WPP
+            val carHotspotPhone = if (!skipWirelessResolve &&
+                overrideIp == null && mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
                 // Long budget: with directed probing (no /24 sweep) this is
                 // cheap — just one TCP probe per known IP every
                 // [WARM_CACHE_RETRY_GAP_MS]. The user's guidance is to set a
@@ -511,7 +1307,13 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 // we want to keep retrying the known IP rather than nag the
                 // user with a chooser. If the AP genuinely re-leased a new
                 // IP, the user can press Scan in the chooser.
-                resolveCarHotspotPhone(timeoutMs = 45_000)
+                //
+                // Budget shortened from 45s → 20s: auto-recovery (ignition-ON
+                // edge + fast idle sweep) typically lands within ~5s of
+                // giveup anyway, so a long initial wait only delays the
+                // first successful retry. We still cover the common
+                // "phone joins AP shortly after car-on" case.
+                resolveCarHotspotPhone(timeoutMs = 20_000)
             } else null
             val carHotspotIp: String? = carHotspotPhone?.let { phone ->
                 // Append the discovered port if it differs from the canonical
@@ -526,7 +1328,11 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
             val manualIp = overrideIp ?: carHotspotIp ?: manualIpFromPrefs
-            if (mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
+            // WPP never has an IP to dial — the phone connects to US — so the
+            // Car-Hotspot "couldn't resolve a phone, give up" branch below must
+            // not run, or the session returns before startWpp() can bind the
+            // listener and the advertised port stays dead.
+            if (mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT && !skipWirelessResolve) {
                 OalLog.i(
                     TAG,
                     "Car Hotspot connect: overrideIp=$overrideIp resolved=$carHotspotIp final=$manualIp",
@@ -540,9 +1346,15 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                         _activePhoneId.value = pickedId
                     }
                 }
-                // Resolve failed and we have nothing to fall back to → guide
-                // the user. Re-open the chooser with a clear message; the
-                // user can re-tap a phone or press Scan.
+                // Resolve failed. Don't open the chooser yet — the periodic
+                // sweep + WiFi onAvailable callbacks + ignition-ON edge keep
+                // retrying behind the scenes, and the user is most often
+                // just "phone hasn't joined the AP yet" on a fresh car-on.
+                // We leave the existing reconnect-attempt machinery to
+                // escalate to the chooser via PICKER_ESCALATION_THRESHOLD
+                // only if recovery genuinely fails to land. Set the message
+                // for whenever the chooser does eventually open, and update
+                // the status banner so the UI reflects the wait.
                 if (carHotspotPhone == null && manualIp == null) {
                     val defaultName = try {
                         knownPhonesStore.phones.first()
@@ -550,11 +1362,44 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                             ?.friendlyName
                     } catch (_: Exception) { null }
                     val who = defaultName ?: "your phone"
-                    _carHotspotChooserMessage.value =
+                    val noIface = !phoneDiscovery.hasAnyIpv4Interface()
+                    val wppMode = preferences.directTransport.first() ==
+                        AppPreferences.DIRECT_TRANSPORT_WPP
+                    _carHotspotChooserMessage.value = if (wppMode) {
+                        // Tapping a phone still dials it — that is the recovery
+                        // path when a session is stuck, and it is worth keeping.
+                        //
+                        // But discovery finds every phone on the network running
+                        // the companion, and only the Bluetooth-connected one can
+                        // actually project: Android Auto is started by that
+                        // phone's own Bluetooth handshake. Dialling any other one
+                        // opens a socket whose Android Auto never arrives.
+                        //
+                        // We cannot change which phone that is — connect() and
+                        // setActiveDevice() are both @SystemApi +
+                        // BLUETOOTH_PRIVILEGED — so name the retry for what it is
+                        // and point at where the switch actually happens.
+                        "Tap a phone to retry the connection to it. Note that Android Auto " +
+                            "only starts on the phone that is currently connected to this car " +
+                            "over Bluetooth — to project from a different phone, switch it in " +
+                            "the car's Bluetooth settings first."
+                    } else if (noIface) {
+                        "Waiting for the car's WiFi network. Make sure the car hotspot is on " +
+                            "(or that this head unit is connected to your phone's hotspot). " +
+                            "We'll reconnect automatically as soon as it's available."
+                    } else {
                         "Couldn't reach $who. Verify it's connected to this car's WiFi and the companion app is started. " +
                             "If the connection looks good, tap your phone again. If its IP changed, press Scan."
-                    _showPhoneChooser.value = true
-                    OalLog.w(TAG, "Car Hotspot resolve gave up after 45s — re-opening chooser with guidance")
+                    }
+                    OalLog.w(
+                        TAG,
+                        if (noIface) "Car Hotspot resolve gave up after 20s \u2014 no IPv4 interface, retrying silently"
+                        else "Car Hotspot resolve gave up after 20s \u2014 retrying silently (auto-recovery handles it)",
+                    )
+                    // Mark a recent failure so the idle sweep cadence
+                    // tightens for the next ~90s. Helps the auto-recovery
+                    // land in ~5s instead of waiting up to 15s.
+                    lastResolveFailureMs = SystemClock.elapsedRealtime()
                     return
                 }
             }
@@ -563,11 +1408,25 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             val defaultPhone = preferences.defaultPhoneName.first()
             sessionManager.setDefaultPhoneName(defaultPhone)
 
+            // Auto-DPI needs the renderer's measured size. Starting before
+            // Compose has measured ships the user's MANUAL dpi to the phone
+            // instead, and the projected UI comes up at the wrong scale until
+            // something forces a rebuild — measured 2026-08-11, dpi=175 on the
+            // first two sessions after launch and 131 on every one after.
+            if (aaAutoDpi && !sessionManager.awaitRenderRect()) {
+                OalLog.w(TAG, "Renderer never reported a size — starting with " +
+                        "manual DPI; scaling may be wrong until reconnect")
+            }
+
             sessionManager.start(
+                admissionCheck = { policyEpoch == usbPolicyEpoch.get() &&
+                    (if (usbAdmission) usbOverrideGeneration != null && sessionManager.externalUsbTransport
+                     else usbOverrideGeneration == null) },
                 codecPreference = codec,
                 micSourcePreference = micSrc,
                 scalingMode = scalingMode,
                 directTransport = directTransport,
+                wppInterfaceName = wppInterfaceName,
                 hotspotSsid = hotspotSsid,
                 hotspotPassword = hotspotPassword,
                 videoAutoNegotiate = videoAutoNeg,
@@ -594,7 +1453,10 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 safeAreaBottom = saBottom,
                 safeAreaLeft = saLeft,
                 safeAreaRight = saRight,
-                callAudioViaCar = callAudioViaCar,
+                gpsForwarding = gpsForwarding,
+                galVersion = galVersion,
+                wppRearmSource = wppRearmSource,
+                seedIdrThresholds = seedIdrThresholds,
             )
     }
 
@@ -611,7 +1473,11 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      * mode has no fallback.
      */
     fun reconnect() {
-        viewModelScope.launch {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (usbOverrideGeneration != null || preferences.directTransport.first() == AppPreferences.DIRECT_TRANSPORT_USB) {
+                restartUnifiedUsb()
+                return@launch
+            }
             OalLog.i(TAG, "reconnect(): tearing down current session")
             sessionManager.stop()
             hasConnected = false
@@ -620,7 +1486,17 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun disconnect() {
-        sessionManager.stop()
+        // stop() closes the native transport, which blocks until the native side
+        // releases its lock. viewModelScope is Dispatchers.Main, so this was the
+        // UI thread sitting inside JNI teardown — five archived ANRs have
+        // "JniTransport stopping" as their last main-thread line.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            usbDispatchMutex.lock()
+            try {
+                stopUnifiedUsb()
+                sessionManager.stop()
+            } finally { usbDispatchMutex.unlock() }
+        }
     }
 
     // --- Multi-phone: Phone Chooser ---
@@ -646,6 +1522,49 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         SharingStarted.WhileSubscribed(5000),
         AppPreferences.DEFAULT_CONNECTION_MODE,
     )
+
+    /**
+     * True when the user has selected the USB (AOAv2) transport.
+     *
+     * `directTransport` and `connectionMode` are independent preferences, and
+     * historically only `AasdkSession` branched on the former — every wireless
+     * behaviour in this ViewModel gated on `connectionMode`, which stays
+     * `car_hotspot` while USB is selected. The result (car app 0.1.371,
+     * 2026-07-27): in USB mode the app still ran mDNS discovery, the UDP
+     * broadcast, the /24 sweep, the "no default phone" chooser gate (20s of
+     * dead time before the USB session even started) and, worst of all, fired
+     * `src=SWEEP` wireless auto-connects on top of a live USB session.
+     *
+     * The Settings help text already promises the correct behaviour — "The
+     * Wi-Fi connection mode below is ignored" — so every wireless trigger now
+     * consults this flow first.
+     */
+    /**
+     * True when the active transport owns its own connection path and needs no
+     * wireless discovery — USB (cable) or WPP (phone dials in to us).
+     *
+     * Named for its original USB-only meaning; it now gates every "should we go
+     * looking for a phone" code path, so WPP must be included or the app burns
+     * UDP broadcasts and /24 sweeps while waiting for an inbound connection.
+     */
+    val usbTransportActive: StateFlow<Boolean> = preferences.directTransport
+        .map {
+            it == AppPreferences.DIRECT_TRANSPORT_USB ||
+                it == AppPreferences.DIRECT_TRANSPORT_WPP
+        }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            AppPreferences.DEFAULT_DIRECT_TRANSPORT == AppPreferences.DIRECT_TRANSPORT_USB,
+        )
+
+    /**
+     * True when wireless phone discovery / auto-connect should run at all.
+     * Car Hotspot mode drives the multi-phone UX, but USB overrides it.
+     */
+    private val wirelessDiscoveryEnabled: Boolean
+        get() = !usbTransportActive.value &&
+            connectionMode.value == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT
 
     /** Persistent known-phones list, surfaced for the chooser + settings. */
     val knownPhones: StateFlow<List<KnownPhone>> = knownPhonesStore.phones.stateIn(
@@ -735,17 +1654,48 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                     ?: known.firstOrNull { it.phoneId == activeId }?.friendlyName
             }.collect { name -> _phoneName.value = name }
         }
+
         // Continuously run mDNS discovery while in Car Hotspot mode. This
         // keeps `knownPhones` "online" status fresh and lets the floating
         // switcher button surface phones the moment they appear on the AP.
         viewModelScope.launch {
-            connectionMode.collect { mode ->
-                if (mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
-                    phoneDiscovery.start()
-                } else {
-                    phoneDiscovery.stop()
+            kotlinx.coroutines.flow.combine(
+                connectionMode,
+                usbTransportActive,
+            ) { mode, usb -> mode to usb }
+                .collect { (mode, usb) ->
+                    if (!usb && mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
+                        phoneDiscovery.start()
+                    } else {
+                        // USB transport: the phone is on the cable, there is
+                        // nothing to discover. Keep mDNS/sweep off entirely.
+                        phoneDiscovery.stop()
+                    }
                 }
-            }
+        }
+        // WPP: bind the inbound listener as soon as the transport is selected.
+        //
+        // Every other transport has an event that starts the session — discovery
+        // resolving a phone (hotspot) or a cable attach (USB). WPP has neither:
+        // the phone connects INBOUND to the {ip, port} we advertised over
+        // Bluetooth, so the socket must already be listening before there is
+        // anything to react to. Waiting for a trigger here is circular, and is
+        // why an earlier revision advertised a port with nothing bound to it.
+        //
+        // So treat "transport == wpp" itself as the trigger: start the session,
+        // which binds the listener and then idles until the phone arrives.
+        viewModelScope.launch {
+            preferences.directTransport
+                .map { it == AppPreferences.DIRECT_TRANSPORT_WPP }
+                .distinctUntilChanged()
+                .collect { isWpp ->
+                    if (!isWpp) return@collect
+                    if (sessionManager.sessionState.value != SessionState.IDLE) return@collect
+                    if (connectInFlight) return@collect
+                    OalLog.i(TAG, "WPP transport selected — binding inbound listener")
+                    hasConnected = false
+                    connect()
+                }
         }
         // Debug aid for emulator testing: when manualIpEnabled is on, inject
         // a synthetic resolved phone into PhoneDiscovery so the picker /
@@ -783,8 +1733,7 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 .distinctUntilChanged()
                 .collect { tuples ->
-                    val mode = connectionMode.value
-                    if (mode != AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) return@collect
+                    if (!wirelessDiscoveryEnabled) return@collect
                     tuples.forEach { (id, name) ->
                         knownPhonesStore.touch(
                             phoneId = id,
@@ -810,31 +1759,134 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                     )
                     _activePhoneId.value = null
                 }
-                // Force-kick auto-reconnect on wake. `phoneDiscovery.phones`
-                // edge-triggered collector only fires when isResolved flips
-                // false→true; after a short sleep the phone often stays
-                // resolved across the gap, so the edge never happens and we
-                // sit idle. The wake event is a level signal — use it to
-                // resync. Gate on the same conditions as the edge collector.
-                if (event.gapMs >= WAKE_AUTO_RECONNECT_MIN_GAP_MS &&
-                    connectionMode.value == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT &&
-                    !alwaysAskPhone.value &&
-                    defaultPhoneId.value.isNotBlank() &&
-                    !connectInFlight &&
-                    sessionManager.sessionState.value == SessionState.IDLE &&
-                    phoneDiscovery.phones.value.any { it.isResolved }) {
+                // Force-kick session ownership on wake. WPP is deliberately
+                // independent of the legacy phone picker and IP discovery: the
+                // Bluetooth dial-back cannot happen until this car first binds
+                // its listener and publishes SDP. Requiring a discovered default
+                // here produced a 78s owner-less wait in one wake and no owner at
+                // all in the next capture.
+                val wppSelected = preferences.directTransport.first() ==
+                    AppPreferences.DIRECT_TRANSPORT_WPP
+                val shouldKick = event.gapMs >= WAKE_AUTO_RECONNECT_MIN_GAP_MS &&
+                    WppWakeReconnectPolicy.shouldKickWake(
+                        wppSelected = wppSelected,
+                        wirelessDiscoveryEnabled = wirelessDiscoveryEnabled,
+                        alwaysAskPhone = alwaysAskPhone.value,
+                        defaultPhonePresent = defaultPhoneId.value.isNotBlank(),
+                        resolvedPhonePresent = phoneDiscovery.phones.value.any { it.isResolved },
+                        connectInFlight = connectInFlight,
+                        sessionIdle = sessionManager.sessionState.value == SessionState.IDLE,
+                        currentWppOwnerPresent = sessionManager.hasCurrentWppOwner(),
+                    )
+                if (shouldKick) {
                     val now = SystemClock.elapsedRealtime()
-                    if (now - lastAutoReconnectAttemptMs >= AUTO_RECONNECT_MIN_GAP_MS) {
+                    if (WppWakeReconnectPolicy.cooldownAllows(
+                            wppSelected = wppSelected,
+                            elapsedSinceAttemptMs = now - lastAutoReconnectAttemptMs,
+                            minimumGapMs = AUTO_RECONNECT_MIN_GAP_MS,
+                        )) {
                         lastAutoReconnectAttemptMs = now
-                        OalLog.i(
-                            TAG,
-                            "Wake event (gap=${event.gapMs}ms) — kicking auto-reconnect",
-                        )
+                        if (wppSelected) {
+                            connectForWppRearm(source = "wake")
+                        } else {
+                            OalLog.i(
+                                TAG,
+                                "Wake event (gap=${event.gapMs}ms) — kicking auto-reconnect",
+                            )
+                            hasConnected = false
+                            connect()
+                        }
+                    }
+                }
+            }
+        }
+        // Ignition ON edge: when the user starts the car (IGNITION_STATE
+        // transitions to ON=4 or START=5), kick an auto-reconnect even if
+        // no other signal fired. This is the authoritative "car is alive
+        // now" event — earlier triggers (WiFi onAvailable, periodic sweep,
+        // phoneDiscovery edge) may race ahead of it, but on slow boots
+        // they're noisier and this edge is the canonical wake.
+        viewModelScope.launch {
+            com.openautolink.app.input.IgnitionMonitor.ignitionState
+                .collect { state ->
+                    val on = state == 4 || state == 5
+                    if (!on) return@collect
+                    val wppSelected = preferences.directTransport.first() ==
+                        AppPreferences.DIRECT_TRANSPORT_WPP
+                    if (!WppWakeReconnectPolicy.shouldKickIgnition(
+                            wppSelected = wppSelected,
+                            wirelessDiscoveryEnabled = wirelessDiscoveryEnabled,
+                            alwaysAskPhone = alwaysAskPhone.value,
+                            defaultPhonePresent = defaultPhoneId.value.isNotBlank(),
+                            connectInFlight = connectInFlight,
+                            sessionIdle = sessionManager.sessionState.value == SessionState.IDLE,
+                            currentWppOwnerPresent = sessionManager.hasCurrentWppOwner(),
+                        )) return@collect
+                    val now = SystemClock.elapsedRealtime()
+                    if (!WppWakeReconnectPolicy.cooldownAllows(
+                            wppSelected = wppSelected,
+                            elapsedSinceAttemptMs = now - lastAutoReconnectAttemptMs,
+                            minimumGapMs = AUTO_RECONNECT_MIN_GAP_MS,
+                        )) return@collect
+                    lastAutoReconnectAttemptMs = now
+                    if (wppSelected) {
+                        connectForWppRearm(source = "ignition")
+                    } else {
+                        OalLog.i(TAG, "Ignition ON — kicking auto-reconnect")
                         hasConnected = false
                         connect()
                     }
                 }
-            }
+        }
+        // Ignition OFF edge: tell the phone we're going away.
+        //
+        // Previously the head unit just stopped — the socket died with the
+        // process and the phone only noticed when its ~9s ping watchdog fired.
+        // From the phone's point of view that is indistinguishable from driving
+        // out of range, so it burns the full timeout and then flails through a
+        // reconnect storm. Sending the protocol ByeBye turns an ambiguous
+        // disappearance into a clean, expected teardown.
+        //
+        // Deliberately narrow: only fires on a real ON -> OFF/LOCK transition
+        // while a session is actually up. The initial null -> OFF read on a cold
+        // start must not count, or we would ByeBye a session we never had.
+        viewModelScope.launch {
+            var wasOn = false
+            com.openautolink.app.input.IgnitionMonitor.ignitionState
+                .collect { state ->
+                    if (state == null) return@collect
+                    val on = state == 4 || state == 5
+                    if (on) {
+                        // Re-arm the advertiser on every ignition ON. Bluetooth
+                        // cycles with the car, and a socket created before that
+                        // is dead — but nothing else notices, because the
+                        // advertiser normally only starts on a preference
+                        // change. Idempotent: a healthy advertiser is left alone.
+                        com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                            .ensureAdvertising()
+                        wasOn = true
+                        return@collect
+                    }
+                    // OFF (2) or LOCK (1), and we previously saw ON.
+                    if (!wasOn) return@collect
+                    if (state != 1 && state != 2) return@collect
+                    wasOn = false
+                    // Clear what we learned about the phone's whereabouts. The
+                    // telematics AP comes back on a different subnet with a
+                    // different phone address, and the companion reopens its
+                    // proxy on a different port, so every cached value is known
+                    // to be wrong before we even try it.
+                    //
+                    // Runs BEFORE the IDLE check and unconditionally: the reset
+                    // matters most when there is no live session, and gating it
+                    // behind the ByeBye meant an ignition cycle from an idle
+                    // state kept stale addresses and never told the companion.
+                    com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                        .resetForNextIgnition()
+                    if (sessionManager.sessionState.value == SessionState.IDLE) return@collect
+                    OalLog.i(TAG, "Ignition OFF — sending ByeBye before teardown")
+                    sessionManager.shutdownGracefully("ignition_off")
+                }
         }
         // Auto-close the phone chooser once we successfully reach STREAMING.
         // Without this the picker stays up after a successful tap-reconnect
@@ -865,8 +1917,9 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                     // message.
                     if (_showPhoneChooser.value) return@collect
                     if (alwaysAskPhone.value) return@collect
-                    val mode = connectionMode.value
-                    if (mode != AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) return@collect
+                    // USB has no phone picker — escalating there would pop a
+                    // wireless chooser over a working cable session.
+                    if (!wirelessDiscoveryEnabled) return@collect
 
                     val activeId = _activePhoneId.value
                     val defaultId = defaultPhoneId.value
@@ -896,8 +1949,17 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 _carHotspotSwitching,
                 defaultPhoneId,
                 alwaysAskPhone,
-            ) { mode, state, switching, defId, askMode ->
-                computeCarHotspotStatus(mode, state, switching, defId, askMode)
+                preferences.directTransport,
+            ) { values ->
+                @Suppress("UNCHECKED_CAST")
+                computeCarHotspotStatus(
+                    mode = values[0] as String,
+                    state = values[1] as SessionState,
+                    switching = values[2] as Boolean,
+                    defaultId = values[3] as String,
+                    askMode = values[4] as Boolean,
+                    transportIsWpp = values[5] as String == AppPreferences.DIRECT_TRANSPORT_WPP,
+                )
             }.collect { status ->
                 if (_carHotspotStatus.value != status) {
                     OalLog.d(TAG, "carHotspotStatus: ${_carHotspotStatus.value} -> $status")
@@ -916,7 +1978,14 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         //      subnet and nothing has triggered a re-resolve yet.
         viewModelScope.launch {
             while (true) {
-                kotlinx.coroutines.delay(IDLE_SWEEP_INTERVAL_MS)
+                // Tighten cadence briefly after a resolve failure so the
+                // common case (phone joined the AP a few seconds after we
+                // gave up) recovers in ~3s instead of ~15s.
+                val sinceFailure = if (lastResolveFailureMs == 0L) Long.MAX_VALUE
+                    else SystemClock.elapsedRealtime() - lastResolveFailureMs
+                val interval = if (sinceFailure < FAST_SWEEP_WINDOW_MS)
+                    FAST_IDLE_SWEEP_INTERVAL_MS else IDLE_SWEEP_INTERVAL_MS
+                kotlinx.coroutines.delay(interval)
                 try {
                     val mode = connectionMode.value
                     val state = sessionManager.sessionState.value
@@ -924,6 +1993,13 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                     val haveDefault = defaultPhoneId.value.isNotBlank()
                     val idleAndCarHotspot = mode == AppPreferences.CONNECTION_MODE_CAR_HOTSPOT &&
                         state == SessionState.IDLE
+                    // USB has nothing to sweep for. WPP does: the sweep is how we
+                    // learn the companion's address, which the Bluetooth advertiser
+                    // needs to ask for its AA proxy port. The sweep itself never
+                    // dials; a later admitted Bluetooth handshake may choose the
+                    // companion proxy and source-bind the car's outbound dial.
+                    val transportNow = preferences.directTransport.first()
+                    if (transportNow == AppPreferences.DIRECT_TRANSPORT_USB) continue
                     if (!idleAndCarHotspot) continue
                     if (askMode) continue          // user wants to pick manually
                     if (!haveDefault) continue     // no default → chooser path handles it
@@ -933,7 +2009,14 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                     // Cheap-first: a single UDP broadcast costs ~1 packet
                     // and ~600ms wall time. Only escalate to the full /24
                     // sweep if broadcast comes back empty.
-                    val hits = try { phoneDiscovery.udpBroadcastAllInterfaces(listenWindowMs = 600L) } catch (_: Exception) { 0 }
+                    val hits = try {
+                        if (transportNow == AppPreferences.DIRECT_TRANSPORT_WPP) {
+                            val wppInterface = preferences.wppApInterface.first()
+                            phoneDiscovery.udpBroadcastOnInterface(wppInterface, listenWindowMs = 600L)
+                        } else {
+                            phoneDiscovery.udpBroadcastAllInterfaces(listenWindowMs = 600L)
+                        }
+                    } catch (_: Exception) { 0 }
                     if (hits == 0) {
                         kickSweep()
                     }
@@ -952,8 +2035,7 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val mode = connectionMode.value
-                    if (mode != AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) return
+                    if (!wirelessDiscoveryEnabled) return
                     if (sessionManager.sessionState.value != SessionState.IDLE) return
                     if (!defaultPhoneId.value.isNotBlank()) return
                     if (alwaysAskPhone.value) return
@@ -979,8 +2061,7 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 .map { list -> list.any { it.isResolved } }
                 .distinctUntilChanged()
                 .collect { anyResolved ->
-                    val mode = connectionMode.value
-                    if (mode != AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) return@collect
+                    if (!wirelessDiscoveryEnabled) return@collect
                     if (alwaysAskPhone.value) return@collect
                     if (!anyResolved) return@collect
                     // First-run / data-wipe path: no default yet. Promote the
@@ -1022,6 +2103,24 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 evaluateAutoUsbLogging(enabled, "pref-change")
             }
         }
+        // Maintainer "always log" mode: when the persisted pref is on, start
+        // file logging as soon as the projection screen comes up so the whole
+        // drive is captured without a manual toggle. Observe the pref so
+        // enabling it mid-session starts logging immediately too. Idempotent —
+        // startFileLoggingLocked no-ops when already active (e.g. USB-autostart
+        // or a manual toggle already started it).
+        viewModelScope.launch {
+            preferences.logPersistEnabled.collect { persist ->
+                if (persist) {
+                    synchronized(fileLogToggleLock) {
+                        if (!_fileLoggingActive.value) {
+                            OalLog.i(TAG, "Always-log mode on — starting file logging")
+                            startFileLoggingLocked(requireRemovable = false)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1034,8 +2133,17 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         switching: Boolean,
         defaultId: String,
         askMode: Boolean,
+        transportIsWpp: Boolean,
     ): CarHotspotStatus {
         if (mode != AppPreferences.CONNECTION_MODE_CAR_HOTSPOT) {
+            _carHotspotStatusDetail.value = null
+            return CarHotspotStatus.INACTIVE
+        }
+        // Connection Mode and Transport are separate settings, and Connection
+        // Mode still defaults to Car Hotspot — so on a Wireless (WPP) head unit
+        // this banner appeared anyway, duplicating the status already shown
+        // under the logo and describing a discovery flow WPP does not use.
+        if (transportIsWpp) {
             _carHotspotStatusDetail.value = null
             return CarHotspotStatus.INACTIVE
         }
@@ -1087,7 +2195,9 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     /** Show the phone chooser: disconnect, restart discovery showing all phones. */
     fun showPhoneChooser() {
         _showPhoneChooser.value = true
-        sessionManager.stop()
+        // Same reason as disconnect(): never tear the native session down on the
+        // thread that draws the UI.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) { sessionManager.stop() }
         hasConnected = false
         // Temporarily clear the default filter so all phones appear in discovery,
         // but don't persist — the saved default stays unchanged.
@@ -1123,6 +2233,16 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
      */
     private fun kickSweep() {
         viewModelScope.launch {
+            val transport = try { preferences.directTransport.first() } catch (_: Exception) { "" }
+            if (transport == AppPreferences.DIRECT_TRANSPORT_WPP) {
+                val wppInterface = try {
+                    preferences.wppApInterface.first()
+                } catch (_: Exception) {
+                    AppPreferences.DEFAULT_WPP_AP_INTERFACE
+                }
+                phoneDiscovery.startSweep(forcedInterfaceName = wppInterface)
+                return@launch
+            }
             val auto = try { preferences.carHotspotAutoInterface.first() } catch (_: Exception) { true }
             if (auto) {
                 phoneDiscovery.startSweep()
@@ -1166,7 +2286,9 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         selectPhoneInFlight = true
-        viewModelScope.launch {
+        // IO: this path calls sessionManager.stop(), which blocks in native
+        // teardown. viewModelScope alone is Dispatchers.Main.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 runSelectCarHotspotPhone(phone, phoneId, host)
             } finally {
@@ -1205,8 +2327,43 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
                 TAG,
                 "Switching to ${phone.friendlyName} ($host:${phone.port}) src=${phone.source}",
             )
+            // Feed the resolved address to the Bluetooth advertiser so it can ask
+            // the companion for its AA proxy port. Discovery is the authoritative
+            // source here — the advertiser's own probe runs on the BT dial-back,
+            // seconds after association, and can fire before the phone has
+            // finished coming up on the network.
+            com.openautolink.app.transport.bluetooth.AaWirelessBtControl
+                .lastKnownPhoneIp = host
             _carHotspotSwitching.value = true
             _activePhoneId.value = phoneId
+            // In WPP mode the session owns the listening socket the phone is
+            // about to connect to. Restarting it on every discovery result tore
+            // the listener down repeatedly mid-attempt (observed in-vehicle:
+            // "WPP TCP server stopped/listening" four times in two minutes).
+            // Discovery in WPP mode exists only to learn the phone's address.
+            if (preferences.directTransport.first() == AppPreferences.DIRECT_TRANSPORT_WPP) {
+                // Do not tear the session down — in WPP mode it owns the socket the
+                // phone is about to use.
+                //
+                // Only dial a phone that is the one currently connected over
+                // Bluetooth. On 17.4 the ONLY thing that starts Android Auto is
+                // that phone's own Bluetooth handshake, so dialling a different
+                // phone opens a socket to a companion whose Android Auto will
+                // never connect — the session then sits waiting forever.
+                //
+                // Switching phones means switching which one the head unit is
+                // Bluetooth-connected to, and no third-party app can do that:
+                // BluetoothDevice.connect() and BluetoothAdapter.setActiveDevice()
+                // are both @SystemApi + BLUETOOTH_PRIVILEGED. It belongs to the
+                // car's own Bluetooth settings.
+                val btPhone = com.openautolink.app.transport.bluetooth
+                    .AaWirelessBtControl.activePhoneBt
+                OalLog.i(TAG, "WPP transport — dialling $host" +
+                        (btPhone?.let { " (Bluetooth session held by $it)" } ?: ""))
+                sessionManager.dialCompanionNow(host)
+                _carHotspotSwitching.value = false
+                return
+            }
             sessionManager.stop()
             hasConnected = false
             // Encode the port into the override string when it isn't the
@@ -1299,7 +2456,13 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     ): com.openautolink.app.transport.PhoneDiscovery.DiscoveredPhone? {
         // Make sure discovery is actually running. The init-block flow starts
         // it on connectionMode change, but the user might call connect()
-        // before that emit lands.
+        // before that emit lands. Never start it in USB mode — doConnect()
+        // already short-circuits, but guard here too so no future caller
+        // resurrects the sweep on a cable session.
+        if (usbTransportActive.value) {
+            OalLog.i(TAG, "USB transport — skipping wireless phone resolution")
+            return null
+        }
         phoneDiscovery.start()
 
         val defaultId = try {
@@ -1367,7 +2530,12 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             // for first.
             val defaultJob = async {
                 phoneDiscovery.phones
-                    .map { list -> list.firstOrNull { it.isResolved && it.phoneId == defaultId } }
+                    .map { list ->
+                        list.firstOrNull {
+                            it.isResolved && it.phoneId == defaultId &&
+                                !isUnusableHost(it.host.orEmpty())
+                        }
+                    }
                     .first { it != null }!!
             }
             val anyJob = async {
@@ -1423,9 +2591,14 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun isUnusableHost(host: String): Boolean {
-        // Cheap textual check — `fe80:` prefix covers IPv6 link-local. Avoids
-        // creating an InetAddress just for filtering.
-        return host.startsWith("fe80:", ignoreCase = true)
+        // Delegates to the shared pure predicate so every selection site applies
+        // the same rule. Rejects all IPv6 literals (link-local AND global): the
+        // companion only ever serves IPv4 on the local link, and on a phone
+        // hotspot a global IPv6 (e.g. cellular 2607:…) is advertised over mDNS
+        // but not routable over the SoftAP bridge — dialing it pins the
+        // connector to a dead address and never falls back to the IPv4 the
+        // sweep already knows (issue #48).
+        return com.openautolink.app.transport.HostUsability.isUnusable(host)
     }
 
     /**
@@ -1527,13 +2700,62 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         _showStats.value = !_showStats.value
     }
 
-    private val fileLogToggleLock: Any by lazy { Any() }
-
     /** True while the auto-start-on-USB pref owns the current file-logger session.
      *  When the user manually stops via the overlay record button we clear this
      *  so the auto-start observer won't immediately restart it on the next USB
      *  mount event \u2014 they'll have to toggle the pref off/on or restart the app. */
     @Volatile private var autoUsbLoggingActive = false
+
+    /**
+     * Maintainer-only: zip recent logs and POST them to the configured
+     * endpoint. No-ops (with an ERROR flash) if the feature is unconfigured.
+     * Drives [ProjectionUiState.uploadState] so the floating button shows
+     * amber (uploading) -> green (success) / red (error), reverting after 3s.
+     */
+    fun uploadLogsNow() {
+        if (_uploadState.value == LogUploadState.UPLOADING) return
+        _uploadState.value = LogUploadState.UPLOADING
+        viewModelScope.launch {
+            if (!preferences.logUploadEnabled.first()) {
+                flashUpload(LogUploadState.ERROR)
+                return@launch
+            }
+            val url = preferences.logUploadUrl.first()
+            val token = preferences.logUploadToken.first()
+            val label = preferences.logUploadDeviceLabel.first()
+            if (url.isBlank() || token.isBlank()) {
+                OalLog.w(TAG, "Upload tapped but URL/token not configured")
+                flashUpload(LogUploadState.ERROR)
+                return@launch
+            }
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                LogUploader(getApplication()).upload(url, token, label)
+            }
+            android.widget.Toast.makeText(
+                getApplication(),
+                when (result) {
+                    is UploadResult.Success -> "Uploaded: ${result.coverage}"
+                    is UploadResult.Failure -> "Upload failed: ${result.reason}"
+                },
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            flashUpload(
+                if (result is UploadResult.Success) LogUploadState.SUCCESS
+                else LogUploadState.ERROR
+            )
+        }
+    }
+
+    /** Set the upload state; auto-revert SUCCESS/ERROR to IDLE after 3s. */
+    private fun flashUpload(state: LogUploadState) {
+        _uploadState.value = state
+        if (state == LogUploadState.SUCCESS || state == LogUploadState.ERROR) {
+            viewModelScope.launch {
+                kotlinx.coroutines.delay(3000)
+                if (_uploadState.value == state) _uploadState.value = LogUploadState.IDLE
+            }
+        }
+    }
 
     fun toggleFileLogging() {
         synchronized(fileLogToggleLock) {
@@ -1556,6 +2778,9 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         val path = writer.start(requireRemovable) ?: return false
         fileLogWriter = writer
         DiagnosticLog.fileLogWriter = writer
+        java.io.File(path).parentFile?.let {
+            com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.enable(it)
+        }
         _fileLoggingActive.value = true
         _fileLoggingPath.value = path
         // Write existing ring buffer entries so we have context
@@ -1578,6 +2803,7 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
 
     /** Internal stop helper — must be called under [fileLogToggleLock]. */
     private fun stopFileLoggingLocked() {
+        com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.disable()
         logcatCapture?.stop()
         logcatCapture = null
         fileLogWriter?.stop()
@@ -1698,9 +2924,25 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         panelH: Int = 0,
     ) {
         val stats = _videoStats.value
-        val codecW = if (stats.width > 0) stats.width else sessionManager.touchWidth.value
-        val codecH = if (stats.height > 0) stats.height else sessionManager.touchHeight.value
-        if (codecW <= 0 || codecH <= 0) return
+        val protocolW = sessionManager.touchWidth.value
+        val protocolH = sessionManager.touchHeight.value
+        val videoW = if (stats.width > 0) stats.width else protocolW
+        val videoH = if (stats.height > 0) stats.height else protocolH
+        if (protocolW <= 0 || protocolH <= 0) {
+            // The other way touch dies silently: video stats only start being
+            // collected on SessionState.STREAMING, so a session that comes up via
+            // a recovery path without publishing that state leaves these at zero
+            // and every touch returns here. touchWidth/Height default to 1920x1080
+            // so this should be unreachable — say so if it ever is not.
+            val now = System.currentTimeMillis()
+            if (now - lastNoTouchSizeWarnAt > 5_000L) {
+                lastNoTouchSizeWarnAt = now
+                com.openautolink.app.diagnostics.DiagnosticLog.w("input",
+                    "Dropping touch — no advertised touchscreen dimensions yet " +
+                        "(${protocolW}x${protocolH})")
+            }
+            return
+        }
         // When inner+panel are provided, pretend the view is the panel rect
         // and the codec is the inner rect — this maps edge-of-panel to
         // edge-of-AA-UI (codec col innerW, row innerH) regardless of how the
@@ -1712,27 +2954,58 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         if (innerW > 0 && innerH > 0 && panelW > 0 && panelH > 0) {
             effSurfW = panelW
             effSurfH = panelH
-            effCodecW = innerW
-            effCodecH = innerH
+            val protocolInner = TouchCoordinateSpace.innerForProtocol(
+                protocolWidth = protocolW,
+                protocolHeight = protocolH,
+                videoWidth = videoW,
+                videoHeight = videoH,
+                videoInnerWidth = innerW,
+                videoInnerHeight = innerH,
+            )
+            effCodecW = protocolInner.first
+            effCodecH = protocolInner.second
         } else {
             effSurfW = surfaceWidth
             effSurfH = surfaceHeight
-            effCodecW = codecW
-            effCodecH = codecH
+            effCodecW = protocolW
+            effCodecH = protocolH
         }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             val sx = event.x * effCodecW / effSurfW
             val sy = event.y * effCodecH / effSurfH
             Log.d("TouchDebug", "viewSurf=${surfaceWidth}x${surfaceHeight} " +
-                "effSurf=${effSurfW}x${effSurfH} effCodec=${effCodecW}x${effCodecH} " +
+                "video=${videoW}x${videoH} protocol=${protocolW}x${protocolH} " +
+                "effSurf=${effSurfW}x${effSurfH} effTouch=${effCodecW}x${effCodecH} " +
                 "raw=(${event.x.toInt()},${event.y.toInt()}) scaled=(${sx.toInt()},${sy.toInt()})")
+            val now = System.currentTimeMillis()
+            if (now - lastTouchMappingLogAt > 5_000L) {
+                lastTouchMappingLogAt = now
+                com.openautolink.app.diagnostics.DiagnosticLog.i(
+                    "input",
+                    "Touch mapping active: video=${videoW}x${videoH} " +
+                        "protocol=${protocolW}x${protocolH} " +
+                        "panel=${effSurfW}x${effSurfH} " +
+                        "innerTouch=${effCodecW}x${effCodecH}",
+                )
+            }
         }
         touchForwarder.onTouch(event, effSurfW, effSurfH, effCodecW, effCodecH)
     }
 
     /** Handle a steering wheel key event. Returns true if consumed. */
     fun onKeyEvent(event: KeyEvent): Boolean {
+        if (_carPlayState.value.selected) return false // No invented CarPlay steering/HFP mapping.
         return steeringWheelController.onKeyEvent(event)
+    }
+
+    /**
+     * Run a simulated ignition cycle: shutdown, Bluetooth loss, then reconnect.
+     *
+     * Exists so the sequence where every recent failure has occurred can be
+     * exercised in the driveway, repeatedly, instead of once per drive.
+     */
+    fun simulateIgnitionCycle() {
+        sessionManager.debugSimulateIgnitionCycle()
     }
 
     /** Called when the SurfaceView surface is created or changed. */
@@ -1749,7 +3022,22 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             Log.d(TAG, "Surface stabilized at ${width}x${height}")
             com.openautolink.app.diagnostics.DiagnosticLog.i("video",
                 "Surface stabilized: ${width}x${height}")
-            sessionManager.videoDecoder?.attach(surface, width, height)
+            // Publish to the SessionManager so the surface survives decoder
+            // recreation regardless of which lifecycle moves first.
+            sessionManager.publishSurface(surface, width, height)
+            val decoder = sessionManager.videoDecoder
+            if (decoder == null) {
+                // Say so. This is a silent no-op that produced a black screen
+                // with a perfectly healthy 41fps stream behind it: the surface
+                // was ready 42s before the decoder existed, and nothing later
+                // handed it over. The pending surface is kept and attached when
+                // a decoder appears — the log line matters because "Surface
+                // stabilized" above makes it look like something happened.
+                com.openautolink.app.diagnostics.DiagnosticLog.i("video",
+                    "Surface ready but no decoder yet — will attach when one exists")
+                return@launch
+            }
+            decoder.attach(surface, width, height)
             // Surface may have attached after the bridge's SPS/PPS+IDR replay arrived,
             // meaning the IDR was dropped (codec wasn't configured yet). Request a
             // fresh keyframe so the bridge sends a new IDR now that the codec is ready.
@@ -1762,13 +3050,26 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
         pendingSurface = null
         pendingSurfaceWidth = 0
         pendingSurfaceHeight = 0
-        sessionManager.videoDecoder?.detach()
+        sessionManager.publishSurface(null, 0, 0)
+        // detach() touches MediaCodec, which blocks. This is a SurfaceView
+        // callback, so it arrives on the main thread.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            sessionManager.videoDecoder?.detach()
+        }
     }
 
     /** Attach pending surface to a newly created decoder. Called by session observer. */
     internal fun attachPendingSurface() {
-        val s = pendingSurface ?: return
-        sessionManager.videoDecoder?.attach(s, pendingSurfaceWidth, pendingSurfaceHeight)
+        val s = pendingSurface
+        val d = sessionManager.videoDecoder
+        if (s == null || d == null) {
+            // Both silent returns produced a black screen with a healthy stream
+            // behind it, and neither left a trace. Say which half was missing.
+            com.openautolink.app.diagnostics.DiagnosticLog.w("video",
+                "Cannot attach surface: pendingSurface=${s != null} decoder=${d != null}")
+            return
+        }
+        d.attach(s, pendingSurfaceWidth, pendingSurfaceHeight)
     }
 
     private fun registerTransportNetworkCallback() {
@@ -1810,6 +3111,10 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        usbDispatchEpoch.incrementAndGet()
+        unifiedUsbManager?.stop()
+        unifiedUsbManager = null
+        sessionManager.externalUsbTransport = false
         try {
             connectivityManager.unregisterNetworkCallback(transportNetworkCallback)
         } catch (_: Exception) {}
@@ -1817,12 +3122,33 @@ class ProjectionViewModel(application: Application) : AndroidViewModel(applicati
             try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
         }
         wifiAvailableCallback = null
+        sessionManager.onDecoderCreated = null
+        videoStatsJob?.cancel()
+        audioStatsJob?.cancel()
         // Stop file logging if active
+        com.openautolink.app.diagnostics.EvTelemetryRecorder.instance.disable()
         logcatCapture?.stop()
         fileLogWriter?.stop()
         DiagnosticLog.fileLogWriter = null
         unregisterUsbStorageReceiver()
-        sessionManager.stop()
+        // onCleared() runs on the main thread. Hand the native teardown to a
+        // plain thread — viewModelScope is already cancelled by this point, so a
+        // coroutine here would never run.
+        Thread({
+            try {
+                kotlinx.coroutines.runBlocking {
+                    usbDispatchMutex.lock()
+                    try {
+                        retireUsbProjection()
+                        usbHandoff.release()
+                        usbSwitchPolicy.clearRetired()
+                    } finally { usbDispatchMutex.unlock() }
+                }
+            } catch (_: Exception) {
+                // Keep a failed exact retirement fenced; never reopen WPP on an unproved close.
+                OalLog.e(TAG, "USB handoff stage=FAILED")
+            } finally { carPlayCoordinator.close() }
+        }, "oal-session-stop").start()
         super.onCleared()
     }
 }

@@ -23,6 +23,12 @@ import java.util.Locale
  * so they appear in the diagnostics screen without ADB access.
  */
 class OalApplication : Application() {
+    private val carBluetoothObservationScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate,
+    )
+    internal var carBluetoothConnectionObserver:
+        com.openautolink.app.transport.bluetooth.CarBluetoothConnectionObserver? = null
+        private set
 
     companion object {
         private const val CRASH_FILE = "oal-crash.txt"
@@ -33,10 +39,80 @@ class OalApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Install before any session infrastructure can launch AndroidX CarAppActivity.
+        // onActivityPreCreated applies zero-alpha/non-focusable protection before
+        // BaseCarAppActivity creates the Templates Host surface.
+        com.openautolink.app.cluster.ClusterBootstrapWindowProtector.install(this)
         loadPreviousCrash()
         loadPreviousNativeCrash()
         installCrashHandler()
         installNativeCrashHandler()
+        // Independent default-off compact EV contribution runtime. Initialization
+        // only registers passive observers; it never requests or binds a network.
+        com.openautolink.app.diagnostics.EvContributionService.initialize(this)
+        // One process-owned VHAL source feeds shadow learning and compact capture
+        // even when projection has never started. Sessions only borrow its latest
+        // state and optional AASDK consumer; they never own its subscriptions.
+        val learnedEstimator = com.openautolink.app.data.EvLearnedRateEstimator.getInstance(
+            com.openautolink.app.data.AppPreferences.getInstance(this),
+        )
+        com.openautolink.app.session.SessionManager.installEvLearnedEstimator(learnedEstimator)
+        com.openautolink.app.input.ProcessVehicleDataRuntime.initialize(this, learnedEstimator)
+
+        // Passive, process-scope pre-wake diagnostics. This must be initialized
+        // after the VHAL observer and before Bluetooth advertising so it can
+        // observe (but never cause) the complete pre-ignition sequence.
+        com.openautolink.app.wake.PreWakeMonitor.initialize(this)
+
+        // Independent passive GM profile evidence, default-off with CarPlay. Never
+        // selects/prioritizes phones or alters the existing Android Auto advertiser.
+        carBluetoothConnectionObserver = com.openautolink.app.transport.bluetooth.CarBluetoothConnectionObserver(
+            this,
+            com.openautolink.app.data.AppPreferences.getInstance(this).carPlayEnabled,
+            carBluetoothObservationScope,
+        ).also { it.start() }
+
+        // Android Auto Wireless BT advertiser.
+        //
+        // Must run at PROCESS scope, not session scope: its whole job is to make
+        // the phone start a session, so gating it behind an existing session is
+        // circular. Publishing the SDP record is cheap (one RFCOMM listener) and
+        // idempotent, and the handshake is only answered once credentials have
+        // been supplied.
+        //
+        // Currently opt-in while we validate that gearhead reacts to our record —
+        // enable with:
+        //   adb shell am broadcast -a com.openautolink.app.DEBUG_AAW_BT \
+        //     --es ssid <SSID> --es psk <KEY> --es ip <CAR_IP> --ei port 5277
+        com.openautolink.app.transport.bluetooth.AaWirelessBtControl.init(this)
+
+        // Create the process-wide MediaSession and publish its token to the
+        // MediaBrowserService exactly once, at process start. The GM AAOS
+        // cluster media widget binds a MediaController to this token, and
+        // MediaBrowserServiceCompat.setSessionToken only accepts a token once
+        // per service instance. Creating the session here (process scope) —
+        // rather than per-connection in SessionManager — guarantees the token
+        // is published once and stays valid across every connect/disconnect,
+        // sleep/wake, and phone-identity switch. This is the fix for the
+        // "music cluster frozen after switching phones" bug: a per-session
+        // MediaSession was being recreated on switch, and its new token could
+        // never reach the already-bound cluster.
+        try {
+            val media = com.openautolink.app.media.OalMediaSessionManager.getInstance(this)
+            media.initialize()
+            media.getSessionToken()?.let { token ->
+                com.openautolink.app.media.OalMediaBrowserService.updateSessionToken(token)
+            }
+            Log.i("OAL-App", "Process-wide MediaSession initialized and token published")
+        } catch (e: Throwable) {
+            Log.w("OAL-App", "Failed to initialize MediaSession: ${e.message}")
+        }
+    }
+
+    override fun onTerminate() {
+        carBluetoothConnectionObserver?.close()
+        carBluetoothObservationScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        super.onTerminate()
     }
 
     /**

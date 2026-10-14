@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.KeyEvent
@@ -18,6 +19,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.openautolink.app.data.AppPreferences
 import com.openautolink.app.ui.navigation.AppNavHost
 import com.openautolink.app.ui.projection.ProjectionViewModel
@@ -29,27 +31,60 @@ import kotlinx.coroutines.runBlocking
 
 class MainActivity : ComponentActivity() {
 
-    private val requiredPermissions = arrayOf(
-        Manifest.permission.RECORD_AUDIO,
-        Manifest.permission.ACCESS_FINE_LOCATION,
-        Manifest.permission.ACCESS_COARSE_LOCATION,
-        Manifest.permission.POST_NOTIFICATIONS,
-        Manifest.permission.BLUETOOTH_CONNECT,
-        Manifest.permission.BLUETOOTH_SCAN,
-    )
+    private val requiredPermissions = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        add(Manifest.permission.ACCESS_FINE_LOCATION)
+        add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        add(Manifest.permission.BLUETOOTH_CONNECT)
+    }.toTypedArray()
+
+    private var usbVpnConsentGeneration: Long? = null
+    private val usbVpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        usbVpnConsentGeneration?.let { generation ->
+            com.openautolink.app.carplay.UsbCarPlayVpnConsent.complete(
+                generation, result.resultCode == android.app.Activity.RESULT_OK)
+        }
+        usbVpnConsentGeneration = null
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        com.openautolink.app.input.ProcessVehicleDataRuntime.requestSubscriptionRefresh("permission-result")
         val denied = results.filterValues { !it }.keys
         if (denied.isNotEmpty()) {
             Log.w("MainActivity", "Permissions denied: $denied")
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        usbVpnConsentGeneration?.let { outState.putLong("usbVpnConsentGeneration", it) }
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        usbVpnConsentGeneration = savedInstanceState?.getLong("usbVpnConsentGeneration")?.takeIf { it > 0 }
+        lifecycleScope.launch {
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                com.openautolink.app.carplay.UsbCarPlayVpnConsent.request.collect { request ->
+                    if (request != null && usbVpnConsentGeneration != request.generation) {
+                        usbVpnConsentGeneration = request.generation
+                        try { usbVpnConsentLauncher.launch(request.intent) }
+                        catch (_: Exception) {
+                            com.openautolink.app.carplay.UsbCarPlayVpnConsent.complete(request.generation, false)
+                            usbVpnConsentGeneration = null
+                        }
+                    }
+                }
+            }
+        }
 
         // Init version-prefixed logging (reads versionName from PackageInfo)
         try {
@@ -88,6 +123,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Seed SessionManager with the current AAOS day/night state even when
+        // no configuration change event has fired yet.
+        publishCurrentUiNightMode("onCreate")
+
         // User tapped "Exit" in the AA app launcher on the phone. Background
         // our app fully — both the MainActivity task and the hidden
         // CarAppActivity task (templates host for cluster). User re-enters by
@@ -116,11 +155,20 @@ class MainActivity : ComponentActivity() {
         // which disables the OalClusterService component — Templates Host
         // then unbinds, our Session.onDestroy runs, and the cluster Activity
         // is fully released.
-        try {
-            com.openautolink.app.session.SessionManager.instanceOrNull()?.stop()
-        } catch (e: Exception) {
-            Log.w("MainActivity", "SessionManager.stop() failed: ${e.message}")
-        }
+        // Off the main thread: stop() closes the native transport and blocks
+        // until the native side releases its lock. This is an Activity lifecycle
+        // callback, so it runs on the UI thread — the shape behind eight of the
+        // ANRs in the log archive, whose last main-thread line is
+        // "JniTransport stopping".
+        Thread({
+            try {
+                kotlinx.coroutines.runBlocking {
+                    com.openautolink.app.session.SessionManager.instanceOrNull()?.stop()
+                }
+            } catch (e: Exception) {
+                Log.w("MainActivity", "SessionManager.stop() failed: ${e.message}")
+            }
+        }, "oal-session-stop").start()
 
         val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
         // Finish every task this app owns (MainActivity + CarAppActivity live
@@ -139,7 +187,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.openautolink.app.input.ProcessVehicleDataRuntime.requestSubscriptionRefresh("activity-resume")
         com.openautolink.app.diagnostics.DiagnosticLog.i("lifecycle", "MainActivity.onResume")
+        com.openautolink.app.wake.PreWakeMonitor.reportActivity(
+            com.openautolink.app.wake.PreWakeActivityCallback.RESUME
+        )
+        publishCurrentUiNightMode("onResume")
         // On AAOS, resume after car sleep leaves TCP sockets dead.
         // SessionManager dedupes against the SCREEN_ON broadcast receiver
         // (which empirically does not fire on this car) and emits a wake
@@ -150,6 +203,9 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         com.openautolink.app.diagnostics.DiagnosticLog.i("lifecycle", "MainActivity.onPause")
+        com.openautolink.app.wake.PreWakeMonitor.reportActivity(
+            com.openautolink.app.wake.PreWakeActivityCallback.PAUSE
+        )
         // Mirror onResume on the sleep side. Lets the next markWake compute
         // gap from "going idle" rather than "last control message", which
         // matters when streaming keeps lastActiveTimestamp fresh right up
@@ -160,11 +216,19 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         com.openautolink.app.diagnostics.DiagnosticLog.i("lifecycle", "MainActivity.onStart")
+        com.openautolink.app.wake.PreWakeMonitor.reportActivity(
+            com.openautolink.app.wake.PreWakeActivityCallback.START
+        )
     }
 
     override fun onStop() {
         super.onStop()
+        // Backgrounding loses presentation, not the CarPlay session. Surface callbacks
+        // detach video; explicit Stop/Exit and ignition-off still retire exact owners.
         com.openautolink.app.diagnostics.DiagnosticLog.i("lifecycle", "MainActivity.onStop")
+        com.openautolink.app.wake.PreWakeMonitor.reportActivity(
+            com.openautolink.app.wake.PreWakeActivityCallback.STOP
+        )
     }
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
@@ -200,7 +264,24 @@ class MainActivity : ComponentActivity() {
             nightMask == android.content.res.Configuration.UI_MODE_NIGHT_NO) {
             val isNight = nightMask == android.content.res.Configuration.UI_MODE_NIGHT_YES
             com.openautolink.app.session.SessionManager.instanceOrNull()?.onUiNightModeChanged(isNight)
+            com.openautolink.app.session.SessionManager.noteUiNightMode(isNight)
         }
+    }
+
+    private fun publishCurrentUiNightMode(reason: String) {
+        val nightMask = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        if (nightMask != android.content.res.Configuration.UI_MODE_NIGHT_YES &&
+            nightMask != android.content.res.Configuration.UI_MODE_NIGHT_NO
+        ) {
+            return
+        }
+        val isNight = nightMask == android.content.res.Configuration.UI_MODE_NIGHT_YES
+        com.openautolink.app.session.SessionManager.noteUiNightMode(isNight)
+        com.openautolink.app.session.SessionManager.instanceOrNull()?.onUiNightModeChanged(isNight)
+        com.openautolink.app.diagnostics.DiagnosticLog.i(
+            "lifecycle",
+            "publishCurrentUiNightMode[$reason]: night=$isNight"
+        )
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
